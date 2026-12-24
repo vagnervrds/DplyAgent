@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.db
+*.db-wal
+*.db-shm
+/log/
+.env
+.env.*
+!.env.example
