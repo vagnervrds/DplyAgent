@@ -5,215 +5,219 @@
 <h1 align="center">DplyAgent</h1>
 
 <p align="center">
-  <strong>Deploy rápido, seguro e com seu agente de IA no controle — sem nunca expor suas credenciais.</strong>
+  <strong>Fast, secure VPS deployments with your AI agent in the driver's seat — without ever exposing your credentials.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/Plataformas-Linux%20%7C%20Windows%20%7C%20macOS-blue" alt="Plataformas" />
-  <img src="https://img.shields.io/badge/Licen%C3%A7a-MIT-green" alt="Licença MIT" />
-  <img src="https://img.shields.io/badge/PRs-bem--vindos-brightgreen" alt="PRs bem-vindos" />
+  <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS-blue" alt="Platforms" />
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License" />
+  <img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs welcome" />
 </p>
 
 <p align="center">
-  <a href="#-o-problema-e-a-solução">Por quê?</a> •
-  <a href="#-recursos">Recursos</a> •
-  <a href="#-como-funciona-com-agentes-de-ia">Agentes de IA</a> •
-  <a href="#-comandos-do-cli">Comandos</a> •
-  <a href="#-download-e-compilação">Download & Compilação</a> •
-  <a href="#-contribuições">Contribuições</a>
+  🇺🇸 <strong>English</strong> &nbsp;|&nbsp; 🇧🇷 <a href="README.pt-BR.md">Português</a>
+</p>
+
+<p align="center">
+  <a href="#-the-problem-and-solution">Why?</a> •
+  <a href="#-features">Features</a> •
+  <a href="#-how-it-works-with-ai-agents">AI Agents</a> •
+  <a href="#-cli-commands">Commands</a> •
+  <a href="#-download-and-build">Download & Build</a> •
+  <a href="#-contributing">Contributing</a>
 </p>
 
 ---
 
-O **DplyAgent** é um binário único em Rust que combina uma **interface gráfica leve** e um **CLI completo** para fazer deploy e gerenciar aplicações em servidores VPS via SSH/SFTP — projetado desde o início para trabalhar em conjunto com agentes de IA **sem jamais expor senhas, chaves privadas ou tokens no chat ou nos logs**.
+**DplyAgent** is a single-binary Rust tool combining a **lightweight graphical interface** and a **full-featured CLI** to deploy and manage applications on VPS servers over SSH/SFTP — designed from the ground up to work alongside AI agents **without ever exposing passwords, private keys, or tokens in chats or logs**.
 
 ---
 
-## 💡 O Problema e a Solução
+## 💡 The Problem and Solution
 
-Usar agentes de IA no terminal ou no editor acelerou drasticamente o desenvolvimento, mas na hora de colocar em produção surge um dilema: fazer todo o deploy manualmente ou correr o risco de expor credenciais de servidor no contexto da IA.
+Using AI agents in your editor or terminal dramatically speeds up development, but when it is time to ship to production you face a dilemma: handle every deploy manually, or risk exposing server credentials in the AI's context.
 
-O **DplyAgent** resolve isso separando **quem guarda o segredo** de **quem executa a operação**:
+**DplyAgent** solves this by separating **who stores the secret** from **who runs the operation**:
 
 ```mermaid
 flowchart LR
-    User["👤 Você (GUI / Terminal)"] -->|Cadastra credenciais| Vault["🔐 Cofre Nativo do SO"]
-    AI["🤖 Agente de IA (CLI)"] -->|"Usa apenas aliases<br/>(dply deploy, exec, logs)"| Bin["⚡ DplyAgent"]
-    Vault -.->|Leitura segura em memória| Bin
-    Bin -->|SSH / SFTP| VPS["🖥️ Servidor VPS"]
+    User["👤 You (GUI / Terminal)"] -->|Registers credentials| Vault["🔐 OS Native Keyring"]
+    AI["🤖 AI Agent (CLI)"] -->|"Uses aliases only<br/>(dply deploy, exec, logs)"| Bin["⚡ DplyAgent"]
+    Vault -.->|Secure in-memory read| Bin
+    Bin -->|SSH / SFTP| VPS["🖥️ VPS Server"]
 ```
 
-- **Você** cadastra servidores, credenciais e aplicações pela interface gráfica (ou terminal interativo). Os segredos ficam protegidos no **cofre nativo do sistema operacional**.
-- **Seu agente de IA** opera o mesmo binário via CLI usando apenas *aliases* (`dply deploy minha-api`, `dply exec prod-1 -- ...`, `dply logs minha-api`), **sem jamais ter acesso às credenciais**.
+- **You** register servers, credentials, and applications through the GUI (or interactive terminal). Secrets stay protected inside your **OS native keyring**.
+- **Your AI agent** operates the same binary via CLI using *aliases* only (`dply deploy my-api`, `dply exec prod-1 -- ...`, `dply logs my-api`), **never seeing or handling credentials**.
 
 ---
 
-## 🎯 Para quem é útil?
+## 🎯 Who Is It For?
 
-- **Desenvolvedores que usam agentes de IA** (Cursor, Claude Code, Codex, Antigravity, etc.) e querem delegar deploys, checagem de logs e manutenção de VPS com segurança.
-- **Indie hackers, freelancers e times enxutos** que mantêm vários projetos em VPS e querem padronizar builds, hooks e uploads sem montar pipelines complexos.
-- **Quem valoriza praticidade e leveza:** um único executável nativo (sem Electron, sem Node, sem OpenSSL externo) que atende tanto quem prefere clicar na GUI quanto quem automatiza tudo no terminal.
-
----
-
-## ✨ Recursos
-
-- **Binário único (GUI + CLI simultâneos):**
-  - Abra o executável sem argumentos (ou rode `dply ui`) para usar a **interface gráfica** — cadastre servidores, aplicações e hooks, faça deploys com um clique, acompanhe logs, navegue e transfira arquivos via **SFTP**, descubra hosts na rede local e rode comandos rápidos.
-  - Passe qualquer subcomando no terminal (`dply deploy`, `dply exec`, `dply logs`, etc.) para operar em **modo CLI headless**, ideal para agentes de IA e scripts.
-  - Com **SQLite em modo WAL**, GUI e CLI funcionam ao mesmo tempo sem conflito.
-- **Credenciais blindadas:**
-  - Senhas e *passphrases* ficam exclusivamente no **cofre nativo do SO** (Windows Credential Manager, macOS Keychain, Linux Secret Service).
-  - Nenhum comando de leitura ou arquivo de log jamais exibe credenciais.
-- **Experiência AI-First:**
-  - `dply --agent` entrega um manual compacto que ensina qualquer agente de IA a descobrir servidores/apps e operar o DplyAgent corretamente.
-  - `dply prompt` (e os botões **"Copiar Prompt IA"** na GUI, nos níveis Geral, Servidor e Aplicação) gera um prompt pronto com o caminho exato do binário e os comandos prontos para colar no seu agente.
-  - Saída estruturada (`--json`) para leitura confiável por IAs e automações.
-- **Deploy inteligente com Git (`--scope`):**
-  - `all`: envia todo o diretório local (ignorando `.git`).
-  - `git-tracked`: envia apenas arquivos rastreados pelo Git — evita vazar `.env` ou itens do `.gitignore`.
-  - `git-modified`: envia somente arquivos modificados ainda não commitados.
-  - `git-commits --commits <id1,id2>`: envia apenas os arquivos alterados em commits específicos.
-- **Pipeline completo com Hooks, Dry-Run e Histórico:**
-  - Execute comandos antes e depois do envio, tanto localmente quanto no servidor remoto, simule o deploy com `--dry-run` e consulte execuções anteriores com `dply history`.
-- **Operação completa da VPS:**
-  - Execute comandos remotos (`dply exec`), acompanhe logs em tempo real (`dply logs -f`), abra sessões SSH interativas no terminal nativo (`dply ssh`) e gerencie arquivos via SFTP direto pela GUI.
-- **Auditoria local automática:**
-  - Toda ação do CLI/agente e resposta do servidor é registrada em `<dir_do_binario>/log/log.log` com rotação automática a cada **1 MB** e retenção dos últimos **5 arquivos** (sempre sem credenciais).
+- **Developers using AI coding agents** (Cursor, Claude Code, Codex, Antigravity, etc.) who want to safely delegate deploys, log inspection, and VPS maintenance.
+- **Indie hackers, freelancers, and lean teams** running multiple projects on VPS servers who want consistent builds, hooks, and uploads without heavy CI/CD pipelines.
+- **Anyone who values speed and simplicity:** a single native executable (no Electron, no Node, no external OpenSSL) that works equally well via GUI or terminal automation.
 
 ---
 
-## 🤖 Como funciona com Agentes de IA
+## ✨ Features
 
-Depois de cadastrar seu servidor pela interface gráfica (ou pelo terminal), basta pedir ao seu agente de IA:
-
-- *"Faz o deploy dessa aplicação usando o DplyAgent"*
-- *"Verifica os últimos logs de produção no servidor `prod-1`"*
-- *"Configura essa nova API no servidor `prod-1` usando o DplyAgent"*
-
-O agente roda `dply --agent` (ou usa o prompt copiado pela GUI) e passa a operar de forma autônoma:
-1. Descobre os servidores e aplicações configurados (`dply server list --json`, `dply app list --json`).
-2. Executa `dply deploy`, `dply exec`, `dply logs` e `dply history` usando apenas os *aliases*.
-3. Valida o resultado — tudo com rastreabilidade no log local e zero exposição de segredos.
+- **Single binary (GUI + CLI simultaneously):**
+  - Run the executable with no arguments (or `dply ui`) to launch the **lightweight GUI** — manage servers, apps, and hooks, run one-click deploys, inspect logs, browse and transfer files over **SFTP**, scan local network hosts, and run quick commands.
+  - Pass any subcommand in the terminal (`dply deploy`, `dply exec`, `dply logs`, etc.) to run in **headless CLI mode**, ideal for AI agents and scripts.
+  - Powered by **SQLite in WAL mode**, so GUI and CLI work concurrently without lock conflicts.
+- **Protected credentials:**
+  - Passwords and passphrases live exclusively in the **OS native keyring** (Windows Credential Manager, macOS Keychain, Linux Secret Service).
+  - No read command or log file ever prints credentials.
+- **AI-First experience:**
+  - `dply --agent` outputs a compact, structured manual teaching any AI agent how to discover servers/apps and operate DplyAgent safely.
+  - `dply prompt` (and the **"Copy AI Prompt"** buttons in the GUI at General, Server, and App levels) generates a ready-to-paste prompt with the exact binary path and commands.
+  - Structured `--json` output for reliable parsing by AI agents and scripts.
+- **Git-aware smart deploys (`--scope`):**
+  - `all`: uploads the entire local directory (ignoring `.git`).
+  - `git-tracked`: uploads only Git-tracked files — avoids leaking `.env` or `.gitignore` entries.
+  - `git-modified`: uploads only uncommitted modified files.
+  - `git-commits --commits <id1,id2>`: uploads only files changed in specific commits.
+- **Full pipeline with Hooks, Dry-Run, and History:**
+  - Run commands before and after upload both locally and remotely, preview the deploy plan with `--dry-run`, and review past deploys with `dply history`.
+- **Complete VPS operations:**
+  - Execute remote commands (`dply exec`), stream live logs (`dply logs -f`), open interactive SSH sessions in your native terminal (`dply ssh`), and manage files via SFTP in the GUI.
+- **Automatic local audit trail:**
+  - Every CLI/agent action and server response is logged to `<binary_dir>/log/log.log` with automatic **1 MB** rotation and retention of the last **5 files** (never logging credentials).
 
 ---
 
-## ⌨️ Comandos do CLI
+## 🤖 How It Works with AI Agents
 
-> **Dica:** Os binários gerados em `dist/` se chamam `dply_linux`, `dply_macos` ou `dply_win.exe`. Nos exemplos abaixo usamos `dply` para simplificar — você pode renomear ou adicionar o binário ao seu `PATH`.
+After registering your server via the GUI (or terminal), simply ask your AI agent:
 
-### Interface Gráfica e Guia para IA
+- *"Deploy this application using DplyAgent"*
+- *"Check the latest production logs on server `prod-1`"*
+- *"Set up this new API on server `prod-1` using DplyAgent"*
+
+The agent runs `dply --agent` (or uses the prompt copied from the GUI) and operates autonomously:
+1. Discovers configured servers and apps (`dply server list --json`, `dply app list --json`).
+2. Runs `dply deploy`, `dply exec`, `dply logs`, and `dply history` using aliases only.
+3. Verifies the outcome — with full local audit logging and zero credential exposure.
+
+---
+
+## ⌨️ CLI Commands
+
+> **Tip:** Release binaries are named `dply_linux`, `dply_macos`, and `dply_win.exe`. The examples below use `dply` for brevity — feel free to rename the binary or add it to your `PATH`.
+
+### Graphical Interface & AI Guide
 ```bash
-dply                                            # Abre a interface gráfica (GUI)
-dply ui                                         # Abre a interface gráfica explicitamente
-dply --agent                                    # Imprime o manual estruturado para agentes de IA
-dply prompt [--server <alias>] [--app <nome>]   # Gera prompt pronto para copiar no agente
+dply                                            # Launch the graphical user interface (GUI)
+dply ui                                         # Launch the GUI explicitly
+dply --agent                                    # Print the structured manual for AI agents
+dply prompt [--server <alias>] [--app <name>]   # Generate a ready-to-paste prompt for your AI agent
 ```
 
-### Servidores
+### Servers
 ```bash
-dply server add <alias> --host <ip> --user <usuario> [--port 22] [--auth password|ssh-key|ssh-agent|none] [--key-path <caminho>]
-dply server list [--json]                       # Lista servidores cadastrados (sem credenciais)
-dply server edit <alias>                        # Edita host, porta, usuário ou credencial
-dply server remove <alias>                      # Remove servidor e sua credencial do cofre
-dply server test <alias>                        # Testa conectividade SSH
+dply server add <alias> --host <ip> --user <username> [--port 22] [--auth password|ssh-key|ssh-agent|none] [--key-path <path>]
+dply server list [--json]                       # List registered servers (never prints credentials)
+dply server edit <alias>                        # Edit host, port, user, or credential
+dply server remove <alias>                      # Remove server and delete its credential from the keyring
+dply server test <alias>                        # Test SSH connectivity and authentication
 ```
 
-**Métodos de autenticação suportados (`--auth`):**
-- `password`: senha salva no cofre nativo do SO.
-- `ssh-key`: arquivo de chave privada (`id_ed25519`, `.pem`, etc.), com *passphrase* opcional no cofre do SO.
-- `ssh-agent`: delega a autenticação ao agente SSH do sistema.
-- `none`: conexão sem credencial cadastrada no DplyAgent.
+**Supported authentication methods (`--auth`):**
+- `password`: password stored in the OS native keyring.
+- `ssh-key`: private key file (`id_ed25519`, `.pem`, etc.), with optional passphrase stored in the OS keyring.
+- `ssh-agent`: delegates authentication to the system SSH agent.
+- `none`: connect without a credential stored in DplyAgent.
 
-### Aplicações
+### Applications
 ```bash
-dply app add <nome> --server <alias> --local-path <dir_local> --remote-path <dir_remoto>
+dply app add <name> --server <alias> --local-path <local_dir> --remote-path <remote_dir>
 dply app list [--server <alias>] [--json]
-dply app show <nome> [--json]                   # Exibe configuração e hooks da aplicação
-dply app edit <nome>                            # Edita caminhos, servidor, logs e hooks
-dply app remove <nome>                          # Remove aplicação
+dply app show <name> [--json]                   # Show application configuration and hooks
+dply app edit <name>                            # Edit paths, server, log command, and hooks
+dply app remove <name>                          # Remove application
 ```
 
-### Deploy, Logs, Histórico e Execução Remota
+### Deploy, Logs, History & Remote Execution
 ```bash
 dply deploy <app> [--scope all|git-tracked|git-modified|git-commits] [--commits <h1,h2>] [--dry-run]
-dply history <app> [--limit 20] [--json]        # Histórico de deploys da aplicação
-dply logs <app> [-f|--follow]                   # Visualiza ou acompanha logs da aplicação
-dply exec <server> -- <comando>                 # Executa comando remoto via SSH
-dply ssh <server>                               # Abre sessão SSH no terminal nativo
+dply history <app> [--limit 20] [--json]        # Show deploy history for an application
+dply logs <app> [-f|--follow]                   # View or follow application logs
+dply exec <server> -- <command>                 # Run a remote command over SSH
+dply ssh <server>                               # Open an interactive SSH session in the native terminal
 ```
 
-### Hooks de Deploy
-Cada aplicação suporta 4 etapas configuráveis:
+### Deploy Hooks
+Each application supports 4 configurable stages:
 
-| Etapa | Onde executa | Exemplo de uso |
+| Stage | Runs On | Example |
 | --- | --- | --- |
-| `pre_deploy_local` | Máquina local | `npm run build`, `cargo build --release` |
-| `pre_deploy_remote` | Servidor VPS | Backup da versão atual, parar serviço |
-| `post_deploy_remote` | Servidor VPS | Migrations, `systemctl restart app`, `docker compose up -d` |
-| `post_deploy_local` | Máquina local | Limpar temporários, enviar notificação |
+| `pre_deploy_local` | Local machine | `npm run build`, `cargo build --release` |
+| `pre_deploy_remote` | VPS server | Backup current release, stop service |
+| `post_deploy_remote` | VPS server | Run migrations, `systemctl restart app`, `docker compose up -d` |
+| `post_deploy_local` | Local machine | Clean temporary files, send notification |
 
 ---
 
-## 🛠️ Stack Técnica
+## 🛠️ Tech Stack
 
-Construído 100% em **Rust** (edition 2024) para gerar um executável único, rápido e sem dependências de runtime:
+Built 100% in **Rust** (edition 2024) for a single, fast executable with zero runtime dependencies:
 
 - **CLI:** `clap`
 - **GUI:** `eframe` / `egui`
-- **SSH / SFTP:** `russh` + `russh-sftp` sobre `tokio`
-- **Banco local:** `rusqlite` (SQLite embutido em modo WAL)
-- **Cofre de credenciais:** `keyring` + `rpassword`
+- **SSH / SFTP:** `russh` + `russh-sftp` on `tokio`
+- **Local database:** `rusqlite` (embedded SQLite in WAL mode)
+- **Credential vault:** `keyring` + `rpassword`
 
 ---
 
-## 📦 Download e Compilação
+## 📦 Download and Build
 
-### Baixar binário pronto
-Você pode baixar a versão mais recente já compilada para **Linux (`dply_linux`)**, **macOS (`dply_macos`)** e **Windows (`dply_win.exe`)** na página de **[Releases](https://github.com/vagnervrds/DplyAgent/releases/latest)**.
+### Download Prebuilt Binaries
+Grab the latest prebuilt binary for **Linux (`dply_linux`)**, **macOS (`dply_macos`)**, or **Windows (`dply_win.exe`)** from the **[Releases](https://github.com/vagnervrds/DplyAgent/releases/latest)** page.
 
-### Compilando do código-fonte
+### Build from Source
 
-**Pré-requisitos:** [Rust](https://www.rust-lang.org/tools/install) (toolchain atual com suporte a Rust 2024).
+**Prerequisites:** [Rust](https://www.rust-lang.org/tools/install) (current stable toolchain supporting Rust 2024).
 
 ```bash
 git clone https://github.com/vagnervrds/DplyAgent.git
 cd DplyAgent
 cargo build --release
 ```
-O binário será gerado em `target/release/dply` (ou `target\release\dply.exe` no Windows).
+The compiled binary will be placed at `target/release/dply` (or `target\release\dply.exe` on Windows).
 
-### Build com os scripts auxiliares
-O projeto inclui scripts prontos que compilam em modo release e geram o executável final em `dist/` (mantendo um único binário por sistema operacional):
+### Build with Helper Scripts
+The repository includes helper scripts that build in release mode and output a single binary per OS into `dist/`:
 
 - **Linux / macOS:**
   ```bash
   ./scripts/build.sh
-  # Gera dist/dply_linux ou dist/dply_macos
+  # Outputs dist/dply_linux or dist/dply_macos
   ```
 - **Windows (PowerShell):**
   ```powershell
   .\scripts\build.ps1
-  # Gera dist\dply_win.exe
+  # Outputs dist\dply_win.exe
   ```
 
 ---
 
-## 🤝 Contribuições
+## 🤝 Contributing
 
-Este é um projeto aberto e **qualquer tipo de contribuição é muito bem-vinda** — seja código, correção de bugs, ideias de novas funcionalidades, melhorias de interface/UX, documentação, traduções ou testes em diferentes ambientes.
+This is an open project and **contributions of every kind are welcome** — code, bug fixes, feature ideas, UI/UX improvements, documentation, translations, or testing across platforms.
 
-Para contribuir:
-1. Faça um **Fork** do repositório.
-2. Crie uma branch para sua alteração (`git checkout -b feat/minha-melhoria`).
-3. Faça suas mudanças e valide localmente (`cargo test` / `cargo build --release`).
-4. Abra um **Pull Request** descrevendo o que foi alterado e o porquê.
+How to contribute:
+1. **Fork** the repository.
+2. Create a branch for your change (`git checkout -b feat/my-improvement`).
+3. Make your changes and verify locally (`cargo test` / `cargo build --release`).
+4. Open a **Pull Request** describing what changed and why.
 
-Também fique à vontade para abrir uma *Issue* caso encontre algum problema ou queira discutir uma ideia antes de implementar.
+Feel free to open an *Issue* if you find a bug or want to discuss an idea before implementing it.
 
 ---
 
-## 📄 Licença
+## 📄 License
 
-Distribuído sob a licença **[MIT](LICENSE)** — você pode usar, copiar, modificar, distribuir e incorporar este projeto livremente para **qualquer fim** (pessoal, educacional ou comercial).
+Distributed under the **[MIT](LICENSE)** License — you are free to use, copy, modify, distribute, and incorporate this project for **any purpose** (personal, educational, or commercial).
