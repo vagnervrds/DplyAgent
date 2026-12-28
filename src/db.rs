@@ -217,6 +217,25 @@ impl Database {
         Ok(Some(server))
     }
 
+    /// Removes a server along with all applications (and deploy history) linked to it.
+    pub fn remove_server_cascade(&self, alias: &str) -> Result<Option<(Server, Vec<String>)>> {
+        let existing = self.get_server_by_alias(alias)?;
+        let Some(server) = existing else {
+            return Ok(None);
+        };
+        let linked_apps = self.list_apps(Some(alias))?;
+        let removed_app_names: Vec<String> = linked_apps.into_iter().map(|a| a.name).collect();
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM apps WHERE server_id = ?1", params![server.id])
+            .with_context(|| format!("failed to remove applications linked to server '{alias}'"))?;
+        tx.execute("DELETE FROM servers WHERE id = ?1", params![server.id])
+            .with_context(|| format!("failed to remove server '{alias}'"))?;
+        tx.commit()?;
+
+        Ok(Some((server, removed_app_names)))
+    }
+
     fn map_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
         let auth_str: String = row.get(5)?;
         let credential_key: Option<String> = row.get(7)?;
@@ -528,6 +547,50 @@ mod tests {
         // Remove app, then server
         assert!(db.remove_app("api").unwrap());
         assert!(db.remove_server("prod").unwrap().is_some());
+    }
+
+    #[test]
+    fn remove_server_cascade_deletes_linked_apps_and_history() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("cascade.db")).unwrap();
+
+        let srv = db
+            .add_server(&NewServer {
+                alias: "vps_google_e2m".into(),
+                host: "10.0.0.9".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: AuthType::None,
+                key_path: None,
+                credential_key: None,
+            })
+            .unwrap();
+        let app = db
+            .add_app(&NewApp {
+                name: "web".into(),
+                server_id: srv.id,
+                local_path: "./web".into(),
+                remote_path: "/var/www/web".into(),
+                deploy_method: "sftp".into(),
+                pre_deploy_local: None,
+                pre_deploy_remote: None,
+                post_deploy_remote: None,
+                post_deploy_local: None,
+                log_command: None,
+            })
+            .unwrap();
+        let deploy_id = db.start_deploy(app.id).unwrap();
+        db.finish_deploy(deploy_id, "ok", "done").unwrap();
+
+        // Standard remove still blocks while apps are linked.
+        assert!(db.remove_server("vps_google_e2m").is_err());
+
+        // Cascade remove deletes linked apps, deploy history, and the server.
+        let removed = db.remove_server_cascade("vps_google_e2m").unwrap().unwrap();
+        assert_eq!(removed.0.alias, "vps_google_e2m");
+        assert_eq!(removed.1, vec!["web".to_string()]);
+        assert!(db.get_server_by_alias("vps_google_e2m").unwrap().is_none());
+        assert!(db.list_apps(None).unwrap().is_empty());
     }
 
     #[test]

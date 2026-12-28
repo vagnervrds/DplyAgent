@@ -61,6 +61,34 @@ run_build() {
     rm -f "$DIST_DIR/dply_mac" "$DIST_DIR"/dply_mac_b*
   fi
 
+  # No Linux (GNOME/Wayland/X11), instala icone e .desktop para o sistema reconhecer o icone
+  if [ "$OS_TAG" = "linux" ]; then
+    local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local icon_dir="$xdg_data/icons/hicolor/512x512/apps"
+    local apps_dir="$xdg_data/applications"
+    local installed_icon="$icon_dir/dplyagent.png"
+    mkdir -p "$icon_dir" "$apps_dir"
+    cp "$ICON_PNG" "$installed_icon"
+    cat > "$apps_dir/dplyagent.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=DplyAgent
+Comment=VPS Deploy & AI Broker
+Exec="$out_bin"
+Icon=$installed_icon
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=dplyagent
+EOF
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -f -t "$xdg_data/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+    echo "Icone e atalho GNOME instalados em: $apps_dir/dplyagent.desktop"
+  fi
+
   echo ""
   echo "Build #${build_num} concluido com sucesso!"
   echo "Executavel: $out_bin"

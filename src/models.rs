@@ -128,6 +128,8 @@ pub enum DeployScope {
     All,
     /// Only Git-tracked files (sanitized sync, excludes .env and .gitignore entries).
     GitTracked,
+    /// All Git-tracked files plus untracked files not ignored by .gitignore.
+    GitWorking,
     /// Only modified / uncommitted files in the Git working tree.
     GitModified,
     /// Only files touched by one or more specific Git commit hashes.
@@ -139,6 +141,7 @@ impl fmt::Display for DeployScope {
         let s = match self {
             DeployScope::All => "all",
             DeployScope::GitTracked => "git-tracked",
+            DeployScope::GitWorking => "git-working",
             DeployScope::GitModified => "git-modified",
             DeployScope::GitCommits => "git-commits",
         };

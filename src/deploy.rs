@@ -103,6 +103,13 @@ pub fn collect_scoped_entries(
             let files = run_git_lines(local_root, &["ls-files"])?;
             build_entries_from_relative_paths(local_root, files)
         }
+        DeployScope::GitWorking => {
+            let files = run_git_lines(
+                local_root,
+                &["ls-files", "--cached", "--others", "--exclude-standard"],
+            )?;
+            build_entries_from_relative_paths(local_root, files)
+        }
         DeployScope::GitModified => {
             let mut set = BTreeSet::new();
             // Modified/staged tracked files
@@ -246,6 +253,7 @@ async fn upload_via_sftp(
     remote_root: &str,
     logger: &AuditLogger,
 ) -> Result<(usize, u64)> {
+    let batch_started = std::time::Instant::now();
     let session = ssh::connect(server).await?;
     let channel = session
         .channel_open_session()
@@ -266,26 +274,37 @@ async fn upload_via_sftp(
 
     let mut total_bytes = 0u64;
     for entry in entries {
+        let file_started = std::time::Instant::now();
         let remote_file = format!("{remote_base}/{}", entry.relative_posix);
         if let Some(parent_idx) = remote_file.rfind('/') {
             let parent_dir = &remote_file[..parent_idx];
             ensure_remote_dir(&sftp, parent_dir, &mut created_dirs).await?;
         }
 
-        let data = tokio::fs::read(&entry.local_file)
+        let mut local_f = tokio::fs::File::open(&entry.local_file)
             .await
-            .with_context(|| format!("failed to read local file {}", entry.local_file.display()))?;
+            .with_context(|| format!("failed to open local file {}", entry.local_file.display()))?;
         let mut remote = sftp
             .create(&remote_file)
             .await
             .with_context(|| format!("failed to create remote file {remote_file}"))?;
-        remote
-            .write_all(&data)
+        let written = tokio::io::copy(&mut local_f, &mut remote)
             .await
             .with_context(|| format!("failed to write remote file {remote_file}"))?;
         remote.shutdown().await?;
 
-        total_bytes += data.len() as u64;
+        total_bytes += written;
+        let _ = logger.log(
+            "SFTP_META",
+            &format!(
+                "dir=upload server=\"{}\" src=\"{}\" dst=\"{}\" size_bytes={} duration_ms={}",
+                server.alias,
+                entry.relative_posix,
+                remote_file,
+                written,
+                file_started.elapsed().as_millis()
+            ),
+        );
     }
 
     let _ = sftp.close().await;
@@ -294,13 +313,14 @@ async fn upload_via_sftp(
         .await;
 
     let _ = logger.log(
-        "SFTP",
+        "SFTP_SUMMARY",
         &format!(
-            "[{}] uploaded {} files ({} bytes) to {}",
+            "dir=upload server=\"{}\" remote_root=\"{}\" file_count={} total_bytes={} duration_ms={}",
             server.alias,
+            remote_root,
             entries.len(),
             total_bytes,
-            remote_root
+            batch_started.elapsed().as_millis()
         ),
     );
     Ok((entries.len(), total_bytes))
@@ -507,5 +527,14 @@ mod tests {
         let mod_names: Vec<&str> = modified.iter().map(|e| e.relative_posix.as_str()).collect();
         assert_eq!(mod_names, vec!["app.txt", "new_file.txt"]);
         assert!(!mod_names.contains(&".env"));
+
+        // 4. git-working includes tracked + untracked non-ignored files, excluding .env
+        let working = collect_scoped_entries(root, DeployScope::GitWorking, &[]).unwrap();
+        let work_names: Vec<&str> = working.iter().map(|e| e.relative_posix.as_str()).collect();
+        assert_eq!(
+            work_names,
+            vec![".gitignore", "app.txt", "extra.txt", "new_file.txt"]
+        );
+        assert!(!work_names.contains(&".env"));
     }
 }

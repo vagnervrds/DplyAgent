@@ -103,6 +103,66 @@ async fn run_cli_command(command: Commands, logger: &AuditLogger) -> Result<()> 
                 .ok_or_else(|| anyhow!("servidor '{}' não encontrado", app_cfg.server_alias))?;
             deploy::run_deploy(&db, &app_cfg, &srv, scope, &commits, dry_run, logger).await
         }
+        Commands::Pull {
+            server,
+            paths,
+            json,
+        } => {
+            let srv = db
+                .get_server_by_alias(&server)?
+                .ok_or_else(|| anyhow!("servidor '{}' não encontrado", server))?;
+            let (remote_sources, local_dest) = paths
+                .split_last()
+                .map(|(last, init)| (init, last.as_str()))
+                .ok_or_else(|| anyhow!("informe ao menos um caminho remoto e o destino local"))?;
+            let summary =
+                sftp_ops::pull_paths(&srv, remote_sources, local_dest, logger).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                for f in &summary.files {
+                    println!(
+                        "  [pull] {}:{} -> {} ({} bytes, {} ms)",
+                        srv.alias, f.source, f.destination, f.size_bytes, f.duration_ms
+                    );
+                }
+                println!(
+                    "Download SFTP concluído de '{}': {} arquivo(s), {} bytes em {} ms.",
+                    srv.alias, summary.file_count, summary.total_bytes, summary.duration_ms
+                );
+            }
+            Ok(())
+        }
+        Commands::Push {
+            server,
+            paths,
+            json,
+        } => {
+            let srv = db
+                .get_server_by_alias(&server)?
+                .ok_or_else(|| anyhow!("servidor '{}' não encontrado", server))?;
+            let (local_sources, remote_dest) = paths
+                .split_last()
+                .map(|(last, init)| (init, last.as_str()))
+                .ok_or_else(|| anyhow!("informe ao menos um caminho local e o destino remoto"))?;
+            let summary =
+                sftp_ops::push_paths(&srv, local_sources, remote_dest, logger).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                for f in &summary.files {
+                    println!(
+                        "  [push] {} -> {}:{} ({} bytes, {} ms)",
+                        f.source, srv.alias, f.destination, f.size_bytes, f.duration_ms
+                    );
+                }
+                println!(
+                    "Upload SFTP concluído para '{}': {} arquivo(s), {} bytes em {} ms.",
+                    srv.alias, summary.file_count, summary.total_bytes, summary.duration_ms
+                );
+            }
+            Ok(())
+        }
         Commands::History { app, limit, json } => {
             let _ = logger.log("CLI", &format!("history {app}"));
             let app_cfg = db

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestState {
@@ -48,6 +49,7 @@ enum Tab {
 
 enum BgEvent {
     Status(String),
+    Error(String),
     TestResult { target: String, ok: bool, msg: String },
     SftpEntries(String, Vec<RemoteEntry>),
     ConsoleOutput(String),
@@ -70,16 +72,85 @@ fn hide_console_if_double_clicked() {
     }
 }
 
+const APP_ID: &str = "dplyagent";
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_entry() {
+    let Some(base) = directories::BaseDirs::new() else {
+        return;
+    };
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let _ = ensure_linux_desktop_entry_in(base.data_local_dir(), &exe_path);
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_entry_in(data_dir: &std::path::Path, exe_path: &std::path::Path) -> Result<()> {
+    let icon_dir = data_dir.join("icons/hicolor/512x512/apps");
+    let apps_dir = data_dir.join("applications");
+    std::fs::create_dir_all(&icon_dir)?;
+    std::fs::create_dir_all(&apps_dir)?;
+
+    let icon_path = icon_dir.join(format!("{APP_ID}.png"));
+    let icon_needs_write = match std::fs::read(&icon_path) {
+        Ok(existing) => existing != APP_ICON_PNG,
+        Err(_) => true,
+    };
+    if icon_needs_write {
+        std::fs::write(&icon_path, APP_ICON_PNG)?;
+    }
+
+    let escaped_exe = exe_path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let desktop_content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=DplyAgent\n\
+         Comment=VPS Deploy & AI Broker\n\
+         Exec=\"{escaped_exe}\"\n\
+         Icon={}\n\
+         Terminal=false\n\
+         Categories=Development;Utility;\n\
+         StartupWMClass={APP_ID}\n",
+        icon_path.display()
+    );
+
+    let desktop_path = apps_dir.join(format!("{APP_ID}.desktop"));
+    let desktop_needs_write = match std::fs::read_to_string(&desktop_path) {
+        Ok(existing) => existing != desktop_content,
+        Err(_) => true,
+    };
+    if desktop_needs_write {
+        std::fs::write(&desktop_path, desktop_content)?;
+    }
+
+    if icon_needs_write || desktop_needs_write {
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .output();
+    }
+    Ok(())
+}
+
 pub fn run_gui() -> Result<()> {
     #[cfg(windows)]
     hide_console_if_double_clicked();
 
+    #[cfg(target_os = "linux")]
+    ensure_linux_desktop_entry();
+
     let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(APP_ID)
         .with_inner_size([780.0, 480.0])
         .with_min_inner_size([640.0, 400.0])
         .with_title("DplyAgent — VPS Deploy & AI Broker");
 
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
 
@@ -140,6 +211,9 @@ struct DplyGui {
     console_cmd: String,
     console_output: String,
     audit_log_content: String,
+    audit_log_auto_refresh: bool,
+    audit_log_last_refresh: Instant,
+    audit_log_scroll_to_bottom: bool,
 
     // Git Guide state
     git_version: Option<String>,
@@ -153,6 +227,9 @@ struct DplyGui {
 
     // Visual SSH test feedback ("__form__" for form, or server alias)
     test_states: HashMap<String, TestState>,
+
+    // Pending confirmation to remove a server with linked apps: (server_alias, linked_app_names)
+    confirm_remove_server: Option<(String, Vec<String>)>,
 }
 
 impl DplyGui {
@@ -201,6 +278,9 @@ impl DplyGui {
             console_cmd: "uname -a".into(),
             console_output: String::new(),
             audit_log_content: String::new(),
+            audit_log_auto_refresh: true,
+            audit_log_last_refresh: Instant::now(),
+            audit_log_scroll_to_bottom: true,
 
             git_version: None,
             git_user_name: String::new(),
@@ -210,6 +290,7 @@ impl DplyGui {
             scan_running: false,
             scan_results: Vec::new(),
             test_states: HashMap::new(),
+            confirm_remove_server: None,
         };
         gui.reload_data();
         gui.refresh_local_sftp();
@@ -234,29 +315,81 @@ impl DplyGui {
         self.sftp_local_entries = entries;
     }
 
+    fn log_gui_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.status = msg.clone();
+        if let Ok(logger) = AuditLogger::next_to_binary() {
+            let _ = logger.log("GUI-ERROR", &msg);
+        }
+        self.refresh_audit_log();
+    }
+
     fn reload_data(&mut self) {
-        if let Ok(db) = Database::open_default() {
-            if let Ok(srvs) = db.list_servers() {
-                if self.app_server_alias.is_empty() {
-                    if let Some(first) = srvs.first() {
-                        self.app_server_alias = first.alias.clone();
-                        self.sftp_server_alias = first.alias.clone();
-                        self.console_server_alias = first.alias.clone();
+        match Database::open_default() {
+            Ok(db) => self.reload_data_from(&db),
+            Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
+        }
+    }
+
+    fn reload_data_from(&mut self, db: &Database) {
+        match db.list_servers() {
+            Ok(srvs) => {
+                let sync_alias = |current: &mut String, srvs: &[Server]| {
+                    if current.is_empty() || !srvs.iter().any(|s| s.alias == *current) {
+                        *current = srvs.first().map(|s| s.alias.clone()).unwrap_or_default();
+                    }
+                };
+                sync_alias(&mut self.app_server_alias, &srvs);
+                sync_alias(&mut self.sftp_server_alias, &srvs);
+                sync_alias(&mut self.console_server_alias, &srvs);
+
+                if let Some(editing) = &self.srv_editing {
+                    if !srvs.iter().any(|s| s.alias == *editing) {
+                        self.clear_server_form();
                     }
                 }
                 self.servers = srvs;
             }
-            if let Ok(apps) = db.list_apps(None) {
+            Err(e) => self.log_gui_error(format!("Error listing servers: {e:#}")),
+        }
+        match db.list_apps(None) {
+            Ok(apps) => {
+                if let Some(editing) = &self.app_editing {
+                    if !apps.iter().any(|a| a.name == *editing) {
+                        self.clear_app_form();
+                    }
+                }
                 self.apps = apps;
             }
+            Err(e) => self.log_gui_error(format!("Error listing applications: {e:#}")),
+        }
+    }
+
+    fn on_tab_changed(&mut self) {
+        self.reload_data();
+        match self.tab {
+            Tab::Sftp => self.refresh_local_sftp(),
+            Tab::ConsoleLogs => {
+                self.refresh_audit_log();
+                self.audit_log_scroll_to_bottom = true;
+            }
+            Tab::GitGuide => self.refresh_git_status(),
+            Tab::Servers | Tab::Apps => {}
         }
     }
 
     fn refresh_audit_log(&mut self) {
+        self.audit_log_last_refresh = Instant::now();
         if let Ok(logger) = AuditLogger::next_to_binary() {
             let path = logger.active_log_path();
-            self.audit_log_content = std::fs::read_to_string(&path)
+            let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|_| format!("(Nenhum log encontrado em {})", path.display()));
+            if content != self.audit_log_content {
+                self.audit_log_content = content;
+                if self.audit_log_auto_refresh {
+                    self.audit_log_scroll_to_bottom = true;
+                }
+            }
         }
     }
 
@@ -352,7 +485,7 @@ impl DplyGui {
 
         match res {
             Ok(()) => self.status = format!("Native SSH terminal opened for '{alias}'."),
-            Err(e) => self.status = format!("Failed to open native terminal: {e}"),
+            Err(e) => self.log_gui_error(format!("Failed to open native terminal: {e}")),
         }
     }
 
@@ -387,13 +520,20 @@ impl DplyGui {
                     self.status = msg;
                     self.refresh_audit_log();
                 }
+                BgEvent::Error(msg) => {
+                    self.log_gui_error(msg);
+                }
                 BgEvent::TestResult { target, ok, msg } => {
                     self.test_states.insert(
                         target,
                         if ok { TestState::Ok } else { TestState::Failed },
                     );
-                    self.status = msg;
-                    self.refresh_audit_log();
+                    if ok {
+                        self.status = msg;
+                        self.refresh_audit_log();
+                    } else {
+                        self.log_gui_error(msg);
+                    }
                 }
                 BgEvent::SftpEntries(path, entries) => {
                     self.sftp_path = path;
@@ -422,6 +562,7 @@ impl eframe::App for DplyGui {
         self.poll_events();
         let lang = self.lang;
 
+        let prev_tab = self.tab;
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("DplyAgent");
@@ -446,6 +587,10 @@ impl eframe::App for DplyGui {
             });
         });
 
+        if self.tab != prev_tab {
+            self.on_tab_changed();
+        }
+
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
@@ -463,13 +608,101 @@ impl eframe::App for DplyGui {
             Tab::Servers => self.ui_servers(ui, ctx),
             Tab::Apps => self.ui_apps(ui, ctx),
             Tab::Sftp => self.ui_sftp(ui, ctx),
-            Tab::ConsoleLogs => self.ui_console_logs(ui),
+            Tab::ConsoleLogs => self.ui_console_logs(ui, ctx),
             Tab::GitGuide => self.ui_git_guide(ui, ctx),
         });
+
+        self.ui_confirm_remove_server_modal(ctx);
     }
 }
 
 impl DplyGui {
+    fn ui_confirm_remove_server_modal(&mut self, ctx: &egui::Context) {
+        let Some((alias, linked_apps)) = self.confirm_remove_server.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+
+        egui::Window::new(lang.t("Confirm Server Removal", "Confirmar Remoção de Servidor"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{} '{}' {} {} {}:",
+                    lang.t("Server", "O servidor"),
+                    alias,
+                    lang.t("still has", "ainda possui"),
+                    linked_apps.len(),
+                    lang.t("linked application(s)", "aplicação(ões) vinculada(s)"),
+                ));
+                ui.add_space(4.0);
+                for app_name in &linked_apps {
+                    ui.label(format!("• {app_name}"));
+                }
+                ui.add_space(6.0);
+                ui.label(lang.t(
+                    "Do you want to remove the server AND all linked applications?",
+                    "Deseja remover o servidor E todas as aplicações vinculadas?",
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            egui::RichText::new(lang.t(
+                                "🗑 Remove server & apps",
+                                "🗑 Remover servidor e aplicações",
+                            ))
+                            .color(egui::Color32::LIGHT_RED),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.confirm_remove_server = None;
+            match Database::open_default() {
+                Ok(db) => match db.remove_server_cascade(&alias) {
+                    Ok(Some((rem, removed_apps))) => {
+                        if let Some(k) = rem.credential_key {
+                            if let Err(e) = secrets::delete_secret(&k) {
+                                self.log_gui_error(format!(
+                                    "Server '{alias}' removed, but failed to delete credential: {e:#}"
+                                ));
+                            }
+                        }
+                        let msg = format!(
+                            "Server '{}' and {} linked app(s) ({}) removed.",
+                            alias,
+                            removed_apps.len(),
+                            removed_apps.join(", ")
+                        );
+                        if let Ok(logger) = AuditLogger::next_to_binary() {
+                            let _ = logger.log("GUI", &msg);
+                        }
+                        self.status = msg;
+                        self.reload_data();
+                        self.refresh_audit_log();
+                    }
+                    Ok(None) => self.reload_data(),
+                    Err(e) => self.log_gui_error(format!("Error removing server '{alias}': {e:#}")),
+                },
+                Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
+            }
+        } else if cancel || !open {
+            self.confirm_remove_server = None;
+        }
+    }
     fn ui_servers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.lang;
         ui.columns(2, |cols| {
@@ -502,7 +735,7 @@ impl DplyGui {
                             }
                             Err(e) => {
                                 let _ = tx.send(BgEvent::ScanResults(String::new(), Vec::new()));
-                                let _ = tx.send(BgEvent::Status(format!("Network scan error: {e:#}")));
+                                let _ = tx.send(BgEvent::Error(format!("Network scan error: {e:#}")));
                             }
                         }
                     });
@@ -592,18 +825,43 @@ impl DplyGui {
                                 self.status = format!("AI prompt for '{}' copied (in English)!", s.alias);
                             }
                             if ui.button(lang.t("🗑 Remove", "🗑 Remover")).clicked() {
-                                if let Ok(db) = Database::open_default() {
-                                    match db.remove_server(&s.alias) {
-                                        Ok(Some(rem)) => {
-                                            if let Some(k) = rem.credential_key {
-                                                let _ = secrets::delete_secret(&k);
-                                            }
-                                            self.status = format!("Server '{}' removed.", s.alias);
-                                            self.reload_data();
+                                match Database::open_default() {
+                                    Ok(db) => match db.list_apps(Some(&s.alias)) {
+                                        Ok(linked) if !linked.is_empty() => {
+                                            let names: Vec<String> =
+                                                linked.into_iter().map(|a| a.name).collect();
+                                            self.confirm_remove_server =
+                                                Some((s.alias.clone(), names));
                                         }
-                                        Ok(None) => {}
-                                        Err(e) => self.status = format!("Error: {e}"),
-                                    }
+                                        Ok(_) => match db.remove_server(&s.alias) {
+                                            Ok(Some(rem)) => {
+                                                if let Some(k) = rem.credential_key {
+                                                    if let Err(e) = secrets::delete_secret(&k) {
+                                                        self.log_gui_error(format!(
+                                                            "Server '{}' removed, but failed to delete credential: {e:#}",
+                                                            s.alias
+                                                        ));
+                                                    }
+                                                }
+                                                let msg = format!("Server '{}' removed.", s.alias);
+                                                if let Ok(logger) = AuditLogger::next_to_binary() {
+                                                    let _ = logger.log("GUI", &msg);
+                                                }
+                                                self.status = msg;
+                                                self.reload_data();
+                                                self.refresh_audit_log();
+                                            }
+                                            Ok(None) => self.reload_data(),
+                                            Err(e) => self.log_gui_error(format!("Error: {e:#}")),
+                                        },
+                                        Err(e) => self.log_gui_error(format!(
+                                            "Error checking linked apps for '{}': {e:#}",
+                                            s.alias
+                                        )),
+                                    },
+                                    Err(e) => self.log_gui_error(format!(
+                                        "Error opening database: {e:#}"
+                                    )),
                                 }
                             }
                         });
@@ -686,51 +944,54 @@ impl DplyGui {
                     } else {
                         Some(self.srv_key_path.trim().to_string())
                     };
-                    if let Ok(db) = Database::open_default() {
-                        let cred_key = if !self.srv_secret.is_empty() {
-                            let k = secrets::credential_key_for_server(self.srv_alias.trim());
-                            if let Err(e) = secrets::set_secret(&k, &self.srv_secret) {
-                                self.status = format!("Erro no cofre do SO: {e}");
-                                return;
-                            }
-                            Some(k)
-                        } else {
-                            None
-                        };
+                    match Database::open_default() {
+                        Ok(db) => {
+                            let cred_key = if !self.srv_secret.is_empty() {
+                                let k = secrets::credential_key_for_server(self.srv_alias.trim());
+                                if let Err(e) = secrets::set_secret(&k, &self.srv_secret) {
+                                    self.log_gui_error(format!("Erro no cofre do SO: {e:#}"));
+                                    return;
+                                }
+                                Some(k)
+                            } else {
+                                None
+                            };
 
-                        let res = if let Some(alias) = &self.srv_editing {
-                            db.update_server(
-                                alias,
-                                &UpdateServer {
-                                    alias: None,
-                                    host: Some(self.srv_host.trim().to_string()),
-                                    port: Some(port),
-                                    username: Some(self.srv_user.trim().to_string()),
-                                    auth_type: Some(self.srv_auth),
-                                    key_path: Some(key_path),
-                                    credential_key: cred_key.map(Some),
-                                },
-                            )
-                        } else {
-                            db.add_server(&NewServer {
-                                alias: self.srv_alias.trim().to_string(),
-                                host: self.srv_host.trim().to_string(),
-                                port,
-                                username: self.srv_user.trim().to_string(),
-                                auth_type: self.srv_auth,
-                                key_path,
-                                credential_key: cred_key,
-                            })
-                        };
+                            let res = if let Some(alias) = &self.srv_editing {
+                                db.update_server(
+                                    alias,
+                                    &UpdateServer {
+                                        alias: None,
+                                        host: Some(self.srv_host.trim().to_string()),
+                                        port: Some(port),
+                                        username: Some(self.srv_user.trim().to_string()),
+                                        auth_type: Some(self.srv_auth),
+                                        key_path: Some(key_path),
+                                        credential_key: cred_key.map(Some),
+                                    },
+                                )
+                            } else {
+                                db.add_server(&NewServer {
+                                    alias: self.srv_alias.trim().to_string(),
+                                    host: self.srv_host.trim().to_string(),
+                                    port,
+                                    username: self.srv_user.trim().to_string(),
+                                    auth_type: self.srv_auth,
+                                    key_path,
+                                    credential_key: cred_key,
+                                })
+                            };
 
-                        match res {
-                            Ok(s) => {
-                                self.status = format!("Server '{}' saved!", s.alias);
-                                self.clear_server_form();
-                                self.reload_data();
+                            match res {
+                                Ok(s) => {
+                                    self.status = format!("Server '{}' saved!", s.alias);
+                                    self.clear_server_form();
+                                    self.reload_data();
+                                }
+                                Err(e) => self.log_gui_error(format!("Error saving server: {e:#}")),
                             }
-                            Err(e) => self.status = format!("Error saving server: {e}"),
                         }
+                        Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
                     }
                 }
                 let form_state = self
@@ -750,12 +1011,10 @@ impl DplyGui {
                     let user = self.srv_user.trim().to_string();
                     if host.is_empty() || user.is_empty() {
                         self.test_states.insert("__form__".into(), TestState::Failed);
-                        self.status = lang
-                            .t(
-                                "Fill in Host and Username before testing.",
-                                "Preencha Host e Usuário antes de testar.",
-                            )
-                            .into();
+                        self.log_gui_error(lang.t(
+                            "Fill in Host and Username before testing.",
+                            "Preencha Host e Usuário antes de testar.",
+                        ));
                     } else {
                         let port: u16 = self.srv_port.parse().unwrap_or(22);
                         let alias = if self.srv_alias.trim().is_empty() {
@@ -831,15 +1090,28 @@ impl DplyGui {
             cols[0].heading(lang.t("Applications", "Aplicações"));
             cols[0].add_space(6.0);
 
-            egui::ScrollArea::vertical().show(&mut cols[0], |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("apps_list_scroll")
+                .auto_shrink([false, false])
+                .show(&mut cols[0], |ui| {
                 let apps_clone = self.apps.clone();
                 if apps_clone.is_empty() {
                     ui.label(lang.t("No applications registered yet.", "Nenhuma aplicação cadastrada."));
                 }
                 for a in apps_clone {
                     ui.group(|ui| {
-                        ui.strong(&a.name);
-                        ui.label(format!("[{}] {} -> {}", a.server_alias, a.local_path, a.remote_path));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&a.name);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "({}: {})",
+                                    lang.t("Server", "Servidor"),
+                                    a.server_alias
+                                ))
+                                .weak(),
+                            );
+                        });
+                        ui.label(format!("{} -> {}", a.local_path, a.remote_path));
                         ui.horizontal_wrapped(|ui| {
                             if ui.button(lang.t("✎ Edit", "✎ Editar")).clicked() {
                                 self.app_editing = Some(a.name.clone());
@@ -870,10 +1142,25 @@ impl DplyGui {
                                 self.status = format!("AI prompt for '{}' copied (in English)!", a.name);
                             }
                             if ui.button(lang.t("🗑 Remove", "🗑 Remover")).clicked() {
-                                if let Ok(db) = Database::open_default() {
-                                    let _ = db.remove_app(&a.name);
-                                    self.status = format!("App '{}' removed.", a.name);
-                                    self.reload_data();
+                                match Database::open_default() {
+                                    Ok(db) => match db.remove_app(&a.name) {
+                                        Ok(_) => {
+                                            let msg = format!("App '{}' removed.", a.name);
+                                            if let Ok(logger) = AuditLogger::next_to_binary() {
+                                                let _ = logger.log("GUI", &msg);
+                                            }
+                                            self.status = msg;
+                                            self.reload_data();
+                                            self.refresh_audit_log();
+                                        }
+                                        Err(e) => self.log_gui_error(format!(
+                                            "Error removing application '{}': {e:#}",
+                                            a.name
+                                        )),
+                                    },
+                                    Err(e) => self.log_gui_error(format!(
+                                        "Error opening database: {e:#}"
+                                    )),
                                 }
                             }
                         });
@@ -894,7 +1181,10 @@ impl DplyGui {
                 if t.is_empty() { None } else { Some(t.to_string()) }
             };
 
-            egui::ScrollArea::vertical().show(&mut cols[1], |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("app_form_scroll")
+                .auto_shrink([false, false])
+                .show(&mut cols[1], |ui| {
                 egui::Grid::new("app_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label(lang.t("Name:", "Nome:"));
                     ui.add_enabled(
@@ -905,6 +1195,8 @@ impl DplyGui {
 
                     ui.label(lang.t("Server:", "Servidor:"));
                     egui::ComboBox::from_id_salt("app_srv_combo")
+                        .width(ui.available_width().max(140.0))
+                        .wrap_mode(egui::TextWrapMode::Truncate)
                         .selected_text(&self.app_server_alias)
                         .show_ui(ui, |ui| {
                             for s in &self.servers {
@@ -945,58 +1237,68 @@ impl DplyGui {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(lang.t("Save Application", "Salvar Aplicação")).clicked() {
-                        if let Ok(db) = Database::open_default() {
-                            let srv_id = match db.get_server_by_alias(&self.app_server_alias) {
-                                Ok(Some(s)) => s.id,
-                                _ => {
-                                    self.status = lang
-                                        .t(
+                        match Database::open_default() {
+                            Ok(db) => {
+                                let srv_id = match db.get_server_by_alias(&self.app_server_alias) {
+                                    Ok(Some(s)) => s.id,
+                                    Ok(None) => {
+                                        self.log_gui_error(lang.t(
                                             "Select a valid server before saving.",
                                             "Selecione um servidor válido antes de salvar.",
-                                        )
-                                        .into();
-                                    return;
-                                }
-                            };
+                                        ));
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        self.log_gui_error(format!(
+                                            "Error looking up server '{}': {e:#}",
+                                            self.app_server_alias
+                                        ));
+                                        return;
+                                    }
+                                };
 
-                            let res = if let Some(name) = &self.app_editing {
-                                db.update_app(
-                                    name,
-                                    &UpdateApp {
-                                        server_id: Some(srv_id),
-                                        local_path: Some(self.app_local_path.trim().to_string()),
-                                        remote_path: Some(self.app_remote_path.trim().to_string()),
-                                        deploy_method: Some("sftp".into()),
-                                        pre_deploy_local: Some(opt_str(&self.app_pre_local)),
-                                        pre_deploy_remote: Some(opt_str(&self.app_pre_remote)),
-                                        post_deploy_remote: Some(opt_str(&self.app_post_remote)),
-                                        post_deploy_local: Some(opt_str(&self.app_post_local)),
-                                        log_command: Some(opt_str(&self.app_log_cmd)),
-                                    },
-                                )
-                            } else {
-                                db.add_app(&NewApp {
-                                    name: self.app_name.trim().to_string(),
-                                    server_id: srv_id,
-                                    local_path: self.app_local_path.trim().to_string(),
-                                    remote_path: self.app_remote_path.trim().to_string(),
-                                    deploy_method: "sftp".into(),
-                                    pre_deploy_local: opt_str(&self.app_pre_local),
-                                    pre_deploy_remote: opt_str(&self.app_pre_remote),
-                                    post_deploy_remote: opt_str(&self.app_post_remote),
-                                    post_deploy_local: opt_str(&self.app_post_local),
-                                    log_command: opt_str(&self.app_log_cmd),
-                                })
-                            };
+                                let res = if let Some(name) = &self.app_editing {
+                                    db.update_app(
+                                        name,
+                                        &UpdateApp {
+                                            server_id: Some(srv_id),
+                                            local_path: Some(self.app_local_path.trim().to_string()),
+                                            remote_path: Some(self.app_remote_path.trim().to_string()),
+                                            deploy_method: Some("sftp".into()),
+                                            pre_deploy_local: Some(opt_str(&self.app_pre_local)),
+                                            pre_deploy_remote: Some(opt_str(&self.app_pre_remote)),
+                                            post_deploy_remote: Some(opt_str(&self.app_post_remote)),
+                                            post_deploy_local: Some(opt_str(&self.app_post_local)),
+                                            log_command: Some(opt_str(&self.app_log_cmd)),
+                                        },
+                                    )
+                                } else {
+                                    db.add_app(&NewApp {
+                                        name: self.app_name.trim().to_string(),
+                                        server_id: srv_id,
+                                        local_path: self.app_local_path.trim().to_string(),
+                                        remote_path: self.app_remote_path.trim().to_string(),
+                                        deploy_method: "sftp".into(),
+                                        pre_deploy_local: opt_str(&self.app_pre_local),
+                                        pre_deploy_remote: opt_str(&self.app_pre_remote),
+                                        post_deploy_remote: opt_str(&self.app_post_remote),
+                                        post_deploy_local: opt_str(&self.app_post_local),
+                                        log_command: opt_str(&self.app_log_cmd),
+                                    })
+                                };
 
-                            match res {
-                                Ok(a) => {
-                                    self.status = format!("Application '{}' saved!", a.name);
-                                    self.clear_app_form();
-                                    self.reload_data();
+                                match res {
+                                    Ok(a) => {
+                                        self.status = format!("Application '{}' saved!", a.name);
+                                        self.clear_app_form();
+                                        self.reload_data();
+                                    }
+                                    Err(e) => self.log_gui_error(format!(
+                                        "Error saving application: {e:#}"
+                                    )),
                                 }
-                                Err(e) => self.status = format!("Error saving application: {e}"),
                             }
+                            Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
                         }
                     }
                     if ui.button(lang.t("Clear", "Limpar")).clicked() {
@@ -1009,7 +1311,7 @@ impl DplyGui {
 
     fn trigger_deploy(&mut self, app: App, scope: DeployScope, dry_run: bool) {
         let Some(srv) = self.servers.iter().find(|s| s.alias == app.server_alias).cloned() else {
-            self.status = format!("Servidor '{}' não encontrado.", app.server_alias);
+            self.log_gui_error(format!("Servidor '{}' não encontrado.", app.server_alias));
             return;
         };
         let tx = self.tx.clone();
@@ -1034,11 +1336,20 @@ impl DplyGui {
                     &logger,
                 ))
             })();
-            let msg = match res {
-                Ok(()) => format!("Deploy '{}' ({}) finalizado com sucesso!", app.name, scope),
-                Err(e) => format!("Erro no deploy '{}': {e:#}", app.name),
-            };
-            let _ = tx.send(BgEvent::Status(msg));
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(BgEvent::Status(format!(
+                        "Deploy '{}' ({}) finalizado com sucesso!",
+                        app.name, scope
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Error(format!(
+                        "Erro no deploy '{}': {e:#}",
+                        app.name
+                    )));
+                }
+            }
         });
     }
 
@@ -1126,14 +1437,16 @@ impl DplyGui {
                                     let resp = ui.selectable_label(false, format!("📄  {}", entry.name));
                                     if resp.double_clicked() {
                                         if let Err(e) = open_with_os_default(&full_local) {
-                                            self.status = format!("Failed to open file: {e}");
+                                            self.log_gui_error(format!("Failed to open file: {e:#}"));
                                         } else {
                                             self.status = format!("Opened {}", entry.name);
                                         }
                                     }
                                     resp.context_menu(|ui| {
                                         if ui.button(lang.t("📂 Open with default app", "📂 Abrir com programa padrão")).clicked() {
-                                            let _ = open_with_os_default(&full_local);
+                                            if let Err(e) = open_with_os_default(&full_local) {
+                                                self.log_gui_error(format!("Failed to open file: {e:#}"));
+                                            }
                                             ui.close_menu();
                                         }
                                         if ui.button(lang.t("📋 Copy path", "📋 Copiar endereço")).clicked() {
@@ -1363,7 +1676,7 @@ impl DplyGui {
                     let _ = tx.send(BgEvent::Status(format!("Upload complete ({n} bytes).")));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgEvent::Status(format!("SFTP upload error: {e:#}")));
+                    let _ = tx.send(BgEvent::Error(format!("SFTP upload error: {e:#}")));
                 }
             }
         });
@@ -1378,11 +1691,17 @@ impl DplyGui {
                 sftp_ops::download_single_file(&srv, &remote, &local, &logger).await
             }
             .await;
-            let msg = match res {
-                Ok(n) => format!("Download complete ({n} bytes) -> {}", local.display()),
-                Err(e) => format!("SFTP download error: {e:#}"),
-            };
-            let _ = tx.send(BgEvent::Status(msg));
+            match res {
+                Ok(n) => {
+                    let _ = tx.send(BgEvent::Status(format!(
+                        "Download complete ({n} bytes) -> {}",
+                        local.display()
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Error(format!("SFTP download error: {e:#}")));
+                }
+            }
         });
     }
 
@@ -1400,11 +1719,20 @@ impl DplyGui {
                 Ok::<u64, anyhow::Error>(n)
             }
             .await;
-            let msg = match res {
-                Ok(n) => format!("Opened '{}' ({n} bytes) from temp.", file_name),
-                Err(e) => format!("Failed to open '{}': {e:#}", file_name),
-            };
-            let _ = tx.send(BgEvent::Status(msg));
+            match res {
+                Ok(n) => {
+                    let _ = tx.send(BgEvent::Status(format!(
+                        "Opened '{}' ({n} bytes) from temp.",
+                        file_name
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Error(format!(
+                        "Failed to open '{}': {e:#}",
+                        file_name
+                    )));
+                }
+            }
         });
     }
 
@@ -1426,7 +1754,7 @@ impl DplyGui {
                     let _ = tx.send(BgEvent::Status(format!("Deleted remote file: {remote}")));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgEvent::Status(format!("SFTP delete error: {e:#}")));
+                    let _ = tx.send(BgEvent::Error(format!("SFTP delete error: {e:#}")));
                 }
             }
         });
@@ -1434,7 +1762,7 @@ impl DplyGui {
 
     fn fetch_sftp_dir(&mut self, path: String) {
         let Some(srv) = self.servers.iter().find(|s| s.alias == self.sftp_server_alias).cloned() else {
-            self.status = "Selecione um servidor para navegar no SFTP.".into();
+            self.log_gui_error("Selecione um servidor para navegar no SFTP.");
             return;
         };
         let tx = self.tx.clone();
@@ -1445,13 +1773,21 @@ impl DplyGui {
                     let _ = tx.send(BgEvent::SftpEntries(path, entries));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgEvent::Status(format!("Erro SFTP: {e:#}")));
+                    let _ = tx.send(BgEvent::Error(format!("Erro SFTP: {e:#}")));
                 }
             }
         });
     }
 
-    fn ui_console_logs(&mut self, ui: &mut egui::Ui) {
+    fn ui_console_logs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        const LOG_AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+        if self.audit_log_auto_refresh {
+            if self.audit_log_last_refresh.elapsed() >= LOG_AUTO_REFRESH_INTERVAL {
+                self.refresh_audit_log();
+            }
+            ctx.request_repaint_after(LOG_AUTO_REFRESH_INTERVAL);
+        }
+
         let lang = self.lang;
         ui.heading(lang.t("Quick Console & Audit Log (log/log.log)", "Console Rápido & Auditoria (log/log.log)"));
         ui.horizontal(|ui| {
@@ -1475,11 +1811,18 @@ impl DplyGui {
                             ssh::exec_command(&srv, &cmd, &logger).await
                         }
                         .await;
-                        let msg = match res {
-                            Ok(code) => format!("Comando finalizado (exit_code={code}). Veja o log abaixo."),
-                            Err(e) => format!("Erro ao executar comando: {e:#}"),
-                        };
-                        let _ = tx.send(BgEvent::ConsoleOutput(msg));
+                        match res {
+                            Ok(code) => {
+                                let _ = tx.send(BgEvent::ConsoleOutput(format!(
+                                    "Comando finalizado (exit_code={code}). Veja o log abaixo."
+                                )));
+                            }
+                            Err(e) => {
+                                let msg = format!("Erro ao executar comando: {e:#}");
+                                let _ = tx.send(BgEvent::ConsoleOutput(msg.clone()));
+                                let _ = tx.send(BgEvent::Error(msg));
+                            }
+                        }
                     });
                 }
             }
@@ -1500,11 +1843,24 @@ impl DplyGui {
             ui.strong(lang.t("Local Audit Log (log/log.log):", "Log de Auditoria Local (log/log.log):"));
             if ui.button(lang.t("Refresh Log", "Atualizar Log")).clicked() {
                 self.refresh_audit_log();
+                self.audit_log_scroll_to_bottom = true;
+            }
+            let was_auto = self.audit_log_auto_refresh;
+            ui.checkbox(
+                &mut self.audit_log_auto_refresh,
+                lang.t("Auto-refresh (Auto-scroll)", "Atualizar sempre (Auto-scroll)"),
+            );
+            if self.audit_log_auto_refresh && !was_auto {
+                self.refresh_audit_log();
+                self.audit_log_scroll_to_bottom = true;
             }
         });
 
+        let should_scroll_bottom = self.audit_log_scroll_to_bottom;
         egui::ScrollArea::vertical()
+            .id_salt("audit_log_scroll")
             .auto_shrink([false, false])
+            .stick_to_bottom(self.audit_log_auto_refresh)
             .show(ui, |ui| {
                 let avail_h = ui.available_height().max(180.0);
                 ui.add_sized(
@@ -1512,7 +1868,13 @@ impl DplyGui {
                     egui::TextEdit::multiline(&mut self.audit_log_content)
                         .font(egui::TextStyle::Monospace),
                 );
+                if should_scroll_bottom {
+                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                }
             });
+        if should_scroll_bottom {
+            self.audit_log_scroll_to_bottom = false;
+        }
     }
 
     fn ui_git_guide(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1604,12 +1966,10 @@ impl DplyGui {
                             self.status = format!("Git configured for {name} <{email}>!");
                         }
                         _ => {
-                            self.status = lang
-                                .t(
-                                    "Failed to run git config. Make sure Git is installed.",
-                                    "Falha ao executar git config. Verifique se o Git está instalado.",
-                                )
-                                .into();
+                            self.log_gui_error(lang.t(
+                                "Failed to run git config. Make sure Git is installed.",
+                                "Falha ao executar git config. Verifique se o Git está instalado.",
+                            ));
                         }
                     }
                 }
@@ -1708,5 +2068,294 @@ fn test_status_button(
             )
             .fill(egui::Color32::from_rgb(185, 45, 45)),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn new_test_gui() -> DplyGui {
+        let (tx, rx) = mpsc::channel();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        DplyGui {
+            lang: Lang::PtBr,
+            tab: Tab::Apps,
+            status: String::new(),
+            servers: Vec::new(),
+            apps: Vec::new(),
+            tx,
+            rx,
+            rt,
+            srv_editing: None,
+            srv_alias: String::new(),
+            srv_host: String::new(),
+            srv_port: "22".into(),
+            srv_user: "root".into(),
+            srv_auth: AuthType::Password,
+            srv_key_path: String::new(),
+            srv_secret: String::new(),
+            app_editing: None,
+            app_name: String::new(),
+            app_server_alias: String::new(),
+            app_local_path: String::new(),
+            app_remote_path: "/var/www/app".into(),
+            app_pre_local: String::new(),
+            app_pre_remote: String::new(),
+            app_post_remote: String::new(),
+            app_post_local: String::new(),
+            app_log_cmd: String::new(),
+            sftp_local_path: ".".into(),
+            sftp_local_entries: Vec::new(),
+            sftp_server_alias: String::new(),
+            sftp_path: "/".into(),
+            sftp_entries: Vec::new(),
+            console_server_alias: String::new(),
+            console_cmd: String::new(),
+            console_output: String::new(),
+            audit_log_content: String::new(),
+            audit_log_auto_refresh: true,
+            audit_log_last_refresh: Instant::now(),
+            audit_log_scroll_to_bottom: true,
+            git_version: None,
+            git_user_name: String::new(),
+            git_user_email: String::new(),
+            scan_ports: "22".into(),
+            scan_running: false,
+            scan_results: Vec::new(),
+            test_states: HashMap::new(),
+            confirm_remove_server: None,
+        }
+    }
+
+    #[test]
+    fn reload_data_from_picks_up_external_db_changes() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("gui_reload.db")).unwrap();
+
+        let srv = db
+            .add_server(&NewServer {
+                alias: "prod-vps".into(),
+                host: "10.0.0.1".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: AuthType::None,
+                key_path: None,
+                credential_key: None,
+            })
+            .unwrap();
+        db.add_app(&NewApp {
+            name: "loja".into(),
+            server_id: srv.id,
+            local_path: "./loja".into(),
+            remote_path: "/var/www/loja".into(),
+            deploy_method: "sftp".into(),
+            pre_deploy_local: None,
+            pre_deploy_remote: None,
+            post_deploy_remote: None,
+            post_deploy_local: None,
+            log_command: None,
+        })
+        .unwrap();
+
+        let mut gui = new_test_gui();
+        gui.reload_data_from(&db);
+        assert_eq!(gui.servers.len(), 1);
+        assert_eq!(gui.apps.len(), 1);
+        assert_eq!(gui.app_server_alias, "prod-vps");
+        assert_eq!(gui.apps[0].remote_path, "/var/www/loja");
+
+        // Simulate external AI agent modifying app and renaming server in SQLite.
+        db.update_server(
+            "prod-vps",
+            &UpdateServer {
+                alias: Some("prod-vps-2".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.update_app(
+            "loja",
+            &UpdateApp {
+                remote_path: Some("/srv/loja-v2".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        gui.reload_data_from(&db);
+        assert_eq!(gui.servers[0].alias, "prod-vps-2");
+        assert_eq!(gui.app_server_alias, "prod-vps-2");
+        assert_eq!(gui.sftp_server_alias, "prod-vps-2");
+        assert_eq!(gui.console_server_alias, "prod-vps-2");
+        assert_eq!(gui.apps[0].server_alias, "prod-vps-2");
+        assert_eq!(gui.apps[0].remote_path, "/srv/loja-v2");
+    }
+
+    #[test]
+    fn ui_apps_renders_server_name_without_wrapping_single_chars() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("gui_apps_layout.db")).unwrap();
+        let srv = db
+            .add_server(&NewServer {
+                alias: "servidor-producao".into(),
+                host: "10.0.0.5".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: AuthType::None,
+                key_path: None,
+                credential_key: None,
+            })
+            .unwrap();
+        db.add_app(&NewApp {
+            name: "meu-app".into(),
+            server_id: srv.id,
+            local_path: "/home/user/projects/meu-app".into(),
+            remote_path: "/var/www/meu-app".into(),
+            deploy_method: "sftp".into(),
+            pre_deploy_local: None,
+            pre_deploy_remote: None,
+            post_deploy_remote: None,
+            post_deploy_local: None,
+            log_command: None,
+        })
+        .unwrap();
+
+        let mut gui = new_test_gui();
+        gui.reload_data_from(&db);
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(780.0, 480.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    gui.ui_apps(ui, ctx);
+                });
+            });
+        }
+
+        let mut found_server_shapes = 0;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                let text = text_shape.galley.text();
+                if text.contains("servidor-producao") {
+                    found_server_shapes += 1;
+                    assert_eq!(
+                        text_shape.galley.rows.len(),
+                        1,
+                        "server name galley should stay on a single line, got {} rows for {:?}",
+                        text_shape.galley.rows.len(),
+                        text
+                    );
+                }
+            }
+        }
+        assert!(
+            found_server_shapes >= 2,
+            "expected server name in both app card and combo box, found {found_server_shapes}"
+        );
+    }
+
+    #[test]
+    fn embedded_icon_png_loads_correctly() {
+        let icon = eframe::icon_data::from_png_bytes(APP_ICON_PNG).expect("icon.png should decode");
+        assert_eq!(icon.width, 512);
+        assert_eq!(icon.height, 512);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_creates_icon_and_desktop_file() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("dply_linux");
+        ensure_linux_desktop_entry_in(dir.path(), &exe).unwrap();
+
+        let icon_path = dir.path().join("icons/hicolor/512x512/apps/dplyagent.png");
+        let desktop_path = dir.path().join("applications/dplyagent.desktop");
+        assert!(icon_path.exists());
+        assert!(desktop_path.exists());
+        assert_eq!(std::fs::read(&icon_path).unwrap(), APP_ICON_PNG);
+
+        let desktop = std::fs::read_to_string(&desktop_path).unwrap();
+        assert!(desktop.contains("StartupWMClass=dplyagent"));
+        assert!(desktop.contains(&format!("Icon={}", icon_path.display())));
+        assert!(desktop.contains(&format!("Exec=\"{}\"", exe.display())));
+    }
+
+    #[test]
+    fn ui_console_logs_defaults_to_auto_refresh_and_scrolls_to_bottom() {
+        let mut gui = new_test_gui();
+        gui.tab = Tab::ConsoleLogs;
+        assert!(gui.audit_log_auto_refresh);
+        assert!(gui.audit_log_scroll_to_bottom);
+
+        // Populate enough lines to overflow the scroll viewport.
+        gui.audit_log_content = (1..=120)
+            .map(|i| format!("[2026-12-26T10:00:{:02}] log line #{i}", i % 60))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(780.0, 480.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run(raw_input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    gui.ui_console_logs(ui, ctx);
+                });
+            });
+        }
+
+        // One-shot scroll flag was consumed and periodic repaint was requested.
+        assert!(!gui.audit_log_scroll_to_bottom);
+        let repaint_delay = output
+            .viewport_output
+            .values()
+            .next()
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        assert!(
+            repaint_delay <= Duration::from_secs(1),
+            "expected auto-refresh repaint <= 1s, got {repaint_delay:?}"
+        );
+
+        // Turning auto-refresh off stops periodic repaints once animations settle.
+        gui.audit_log_auto_refresh = false;
+        let mut output_paused = egui::FullOutput::default();
+        for step in 1..=5 {
+            let mut input = raw_input.clone();
+            input.time = Some(step as f64);
+            output_paused = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    gui.ui_console_logs(ui, ctx);
+                });
+            });
+        }
+        let paused_delay = output_paused
+            .viewport_output
+            .values()
+            .next()
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            paused_delay > Duration::from_secs(1),
+            "expected no 1s repaint when auto-refresh is disabled, got {paused_delay:?}"
+        );
     }
 }

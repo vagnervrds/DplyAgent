@@ -53,7 +53,7 @@ pub enum Commands {
     Deploy {
         /// Application name.
         app: String,
-        /// Which files to upload: all, git-tracked (sanitized, respects .gitignore), git-modified, or git-commits.
+        /// Which files to upload: all, git-tracked, git-working (tracked + untracked non-ignored), git-modified, or git-commits.
         #[arg(long, value_enum, default_value_t = DeployScope::All)]
         scope: DeployScope,
         /// Comma-separated commit hashes (required when --scope git-commits).
@@ -62,6 +62,30 @@ pub enum Commands {
         /// Show the full deploy plan without executing hooks or uploading files.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Download one or more files, directories, or wildcard patterns from a server via SFTP.
+    #[command(visible_alias = "download")]
+    Pull {
+        /// Server alias.
+        server: String,
+        /// One or more remote source paths (files, folders, or globs like /out/*.dmg) followed by the local destination path.
+        #[arg(required = true, num_args = 2..)]
+        paths: Vec<String>,
+        /// Output transfer metadata summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upload one or more local files or directories to a server via SFTP.
+    #[command(visible_alias = "upload")]
+    Push {
+        /// Server alias.
+        server: String,
+        /// One or more local source paths (files or folders) followed by the remote destination path.
+        #[arg(required = true, num_args = 2..)]
+        paths: Vec<String>,
+        /// Output transfer metadata summary as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show deploy history for an application.
     History {

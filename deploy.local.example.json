@@ -1,0 +1,60 @@
+{
+  "project_name": "DplyAgent",
+  "dist_dir": "dist",
+  "build_metadata_file": "build.json",
+  "dply_cli_path": "target/release/dply.exe",
+  "windows_icon": {
+    "png": "assets/icon.png",
+    "ico": "assets/icon.ico"
+  },
+  "local_target": {
+    "id": "windows",
+    "label": "Windows",
+    "enabled": true,
+    "build_command": "auto-cargo-release",
+    "running_process_pattern": "^dply(_win)?(_b\\d+)?$",
+    "reopen_if_was_running": false,
+    "artifacts": [
+      {
+        "source": "target/release/dply.exe",
+        "output": "dist/dply_win.exe"
+      }
+    ]
+  },
+  "remote_targets": [
+    {
+      "id": "linux",
+      "label": "Linux",
+      "enabled": true,
+      "server_alias": "my-linux-builder",
+      "app_name": "myproject-build-linux",
+      "remote_path": "/home/deploy/myproject_build",
+      "deploy_scope": "git-working",
+      "pre_deploy_remote": "mkdir -p /home/deploy/myproject_build && rm -rf /home/deploy/myproject_build/src",
+      "build_command": "bash /home/deploy/myproject_build/scripts/remote-build.sh linux",
+      "artifacts": [
+        {
+          "remote": "dist/dply_linux",
+          "output": "dist/dply_linux"
+        }
+      ]
+    },
+    {
+      "id": "macos",
+      "label": "macOS",
+      "enabled": true,
+      "server_alias": "my-macos-builder",
+      "app_name": "myproject-build-macos",
+      "remote_path": "/Users/deploy/myproject_build",
+      "deploy_scope": "git-working",
+      "pre_deploy_remote": "mkdir -p /Users/deploy/myproject_build && rm -rf /Users/deploy/myproject_build/src",
+      "build_command": "bash /Users/deploy/myproject_build/scripts/remote-build.sh macos",
+      "artifacts": [
+        {
+          "remote": "dist/dply_macos",
+          "output": "dist/dply_macos"
+        }
+      ]
+    }
+  ]
+}

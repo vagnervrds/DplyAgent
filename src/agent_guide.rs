@@ -22,10 +22,13 @@ Core commands:
 - Register a new app linked to a server: "{bin}" app add <name> --server <alias> --local-path <local_dir> --remote-path <remote_dir> [--pre-deploy-local "<cmd>"] [--pre-deploy-remote "<cmd>"] [--post-deploy-remote "<cmd>"] [--post-deploy-local "<cmd>"] [--log-command "<cmd>"]
 - Edit an existing app: "{bin}" app edit <name> [same flags]
 - Sanitized deploy (Git-tracked files): "{bin}" deploy <app> --scope git-tracked
+- Working-tree deploy (tracked + untracked non-ignored): "{bin}" deploy <app> --scope git-working
 - Incremental deploy (modified files): "{bin}" deploy <app> --scope git-modified
 - Commit-based deploy: "{bin}" deploy <app> --scope git-commits --commits <hash1,hash2>
 - Dry-run deploy plan: "{bin}" deploy <app> --dry-run
 - Run remote command: "{bin}" exec <server> -- <command>
+- Download remote files/folders/globs via SFTP: "{bin}" pull <server> <remote_src>... <local_dest> [--json]
+- Upload local files/folders via SFTP: "{bin}" push <server> <local_src>... <remote_dest> [--json]
 - Follow logs: "{bin}" logs <app> -f
 "#
     )
@@ -134,12 +137,16 @@ Before asking the user what is configured, run:
   `dply deploy <name> --scope git-tracked --dry-run`
 - Deploy scopes:
   - `--scope git-tracked` (sanitized sync, respects `.gitignore`, excludes `.env`)
+  - `--scope git-working` (all tracked + untracked non-ignored files, excludes `.gitignore` entries)
   - `--scope git-modified` (only uncommitted modified/new files)
   - `--scope git-commits --commits <hash1,hash2>` (files from specific commits)
   - `--scope all` (full directory sync, skips `.git`)
 - Deploy history: `dply history <name> --json`
 - Run remote command (setup services, install deps, inspect server):
   `dply exec <alias> -- <command>`
+- SFTP multi-file / directory / glob transfer (logs metadata only, never file contents):
+  `dply pull <alias> <remote_src1> [remote_src2 ...] <local_dest> [--json]`
+  `dply push <alias> <local_src1> [local_src2 ...] <remote_dest> [--json]`
 - Follow app logs: `dply logs <name> [--follow]`
 - Open interactive SSH shell (for human use): `dply ssh <alias>`
 
