@@ -105,6 +105,22 @@ pub enum Commands {
         #[arg(long, conflicts_with = "server")]
         app: Option<String>,
     },
+    /// Export all registered servers and applications to a portable JSON file (never exports credentials).
+    Export {
+        /// Destination JSON file path (omit to print JSON to stdout).
+        file: Option<std::path::PathBuf>,
+    },
+    /// Import servers and applications from an exported JSON file.
+    Import {
+        /// Source JSON file path.
+        file: std::path::PathBuf,
+        /// Overwrite existing servers and applications with matching alias/name (preserves local keyring credentials).
+        #[arg(long)]
+        overwrite: bool,
+        /// Output import summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check for new builds on GitHub Releases and self-update this binary.
     Update {
         /// Only check if a newer build is available without downloading or replacing the binary.

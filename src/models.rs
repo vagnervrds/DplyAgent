@@ -158,3 +158,121 @@ pub struct DeployRecord {
     pub finished_at: Option<String>,
     pub summary: Option<String>,
 }
+
+pub const EXPORT_FORMAT_ID: &str = "dplyagent-export";
+pub const EXPORT_SCHEMA_VERSION: u32 = 1;
+
+fn default_export_format() -> String {
+    EXPORT_FORMAT_ID.to_string()
+}
+
+fn default_export_version() -> u32 {
+    EXPORT_SCHEMA_VERSION
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_deploy_method() -> String {
+    "sftp".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExportedServer {
+    pub alias: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    pub auth_type: AuthType,
+    #[serde(default)]
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub has_credential: bool,
+}
+
+impl From<&Server> for ExportedServer {
+    fn from(s: &Server) -> Self {
+        Self {
+            alias: s.alias.clone(),
+            host: s.host.clone(),
+            port: s.port,
+            username: s.username.clone(),
+            auth_type: s.auth_type,
+            key_path: s.key_path.clone(),
+            has_credential: s.has_credential,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExportedApp {
+    pub name: String,
+    pub server_alias: String,
+    pub local_path: String,
+    pub remote_path: String,
+    #[serde(default = "default_deploy_method")]
+    pub deploy_method: String,
+    #[serde(default)]
+    pub pre_deploy_local: Option<String>,
+    #[serde(default)]
+    pub pre_deploy_remote: Option<String>,
+    #[serde(default)]
+    pub post_deploy_remote: Option<String>,
+    #[serde(default)]
+    pub post_deploy_local: Option<String>,
+    #[serde(default)]
+    pub log_command: Option<String>,
+}
+
+impl From<&App> for ExportedApp {
+    fn from(a: &App) -> Self {
+        Self {
+            name: a.name.clone(),
+            server_alias: a.server_alias.clone(),
+            local_path: a.local_path.clone(),
+            remote_path: a.remote_path.clone(),
+            deploy_method: a.deploy_method.clone(),
+            pre_deploy_local: a.pre_deploy_local.clone(),
+            pre_deploy_remote: a.pre_deploy_remote.clone(),
+            post_deploy_remote: a.post_deploy_remote.clone(),
+            post_deploy_local: a.post_deploy_local.clone(),
+            log_command: a.log_command.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportBundle {
+    #[serde(default = "default_export_format")]
+    pub format: String,
+    #[serde(default = "default_export_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub exported_at: String,
+    #[serde(default)]
+    pub servers: Vec<ExportedServer>,
+    #[serde(default)]
+    pub apps: Vec<ExportedApp>,
+}
+
+impl ExportBundle {
+    pub fn from_json_str(raw: &str) -> anyhow::Result<Self> {
+        let cleaned = raw.trim_start_matches('\u{feff}');
+        let bundle: Self = serde_json::from_str(cleaned)
+            .map_err(|e| anyhow::anyhow!("invalid JSON configuration file: {e}"))?;
+        Ok(bundle)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportReport {
+    pub servers_added: usize,
+    pub servers_updated: usize,
+    pub servers_skipped: usize,
+    pub apps_added: usize,
+    pub apps_updated: usize,
+    pub apps_skipped: usize,
+    pub servers_missing_credentials: Vec<String>,
+}

@@ -2,16 +2,20 @@ use crate::agent_guide;
 use crate::db::Database;
 use crate::deploy;
 use crate::logger::AuditLogger;
-use crate::models::{App, AuthType, DeployScope, NewApp, NewServer, Server, UpdateApp, UpdateServer};
+use crate::models::{
+    App, AuthType, DeployScope, ExportBundle, ImportReport, NewApp, NewServer, Server, UpdateApp,
+    UpdateServer,
+};
 use crate::net_scan::{self, DiscoveredSsh};
 use crate::secrets;
 use crate::sftp_ops::{self, RemoteEntry};
 use crate::ssh;
+use crate::terminal;
 use crate::updater::{self, UpdateCheckResult};
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -68,6 +72,22 @@ enum BgEvent {
         build: u64,
         result: std::result::Result<PathBuf, String>,
     },
+    ExportFilePicked(std::result::Result<Option<PathBuf>, String>),
+    ImportFilePicked(std::result::Result<Option<PathBuf>, String>),
+}
+
+#[derive(Debug, Clone)]
+struct PendingImportConflict {
+    path: PathBuf,
+    bundle: ExportBundle,
+    srv_conflicts: Vec<String>,
+    app_conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackFileMode {
+    Export,
+    Import,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +286,11 @@ struct DplyGui {
     // Pending confirmation to remove a server with linked apps: (server_alias, linked_app_names)
     confirm_remove_server: Option<(String, Vec<String>)>,
 
+    // Export / Import JSON state
+    file_dialog_open: bool,
+    pending_import_conflict: Option<PendingImportConflict>,
+    fallback_file_modal: Option<(FallbackFileMode, String)>,
+
     // GitHub self-update state
     update_state: UpdateUiState,
     pending_close_for_restart: bool,
@@ -330,6 +355,9 @@ impl DplyGui {
             scan_results: Vec::new(),
             test_states: HashMap::new(),
             confirm_remove_server: None,
+            file_dialog_open: false,
+            pending_import_conflict: None,
+            fallback_file_modal: None,
             update_state: UpdateUiState::Idle,
             pending_close_for_restart: false,
         };
@@ -466,68 +494,24 @@ impl DplyGui {
 
     fn open_native_ssh_terminal(&mut self, alias: &str) {
         let exe = agent_guide::binary_path_display();
-        #[cfg(windows)]
-        let res: std::io::Result<()> = {
-            use std::ffi::OsStr;
-            use std::os::windows::ffi::OsStrExt;
-            use std::ptr;
+        let alias_owned = alias.to_string();
+        let tx = self.tx.clone();
+        self.status = format!("Opening native SSH terminal for '{alias}'...");
 
-            unsafe extern "system" {
-                fn ShellExecuteW(
-                    hwnd: *mut std::ffi::c_void,
-                    lpOperation: *const u16,
-                    lpFile: *const u16,
-                    lpParameters: *const u16,
-                    lpDirectory: *const u16,
-                    nShowCmd: i32,
-                ) -> isize;
+        std::thread::spawn(move || {
+            match terminal::open_ssh_terminal(&exe, &alias_owned) {
+                Ok(term_name) => {
+                    let _ = tx.send(BgEvent::Status(format!(
+                        "Native SSH terminal opened for '{alias_owned}' ({term_name})."
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Error(format!(
+                        "Failed to open native terminal: {e}"
+                    )));
+                }
             }
-
-            let to_wide = |s: &str| -> Vec<u16> {
-                OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-            };
-
-            let op = to_wide("open");
-            let file = to_wide("cmd.exe");
-            let params = to_wide(&format!("/K \"\"{exe}\" ssh {alias}\""));
-            const SW_SHOWNORMAL: i32 = 1;
-
-            let code = unsafe {
-                ShellExecuteW(
-                    ptr::null_mut(),
-                    op.as_ptr(),
-                    file.as_ptr(),
-                    params.as_ptr(),
-                    ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            if code > 32 {
-                Ok(())
-            } else {
-                Err(std::io::Error::other(format!("ShellExecuteW failed with code {code}")))
-            }
-        };
-
-        #[cfg(target_os = "macos")]
-        let res = Command::new("osascript")
-            .args([
-                "-e",
-                &format!(r#"tell application "Terminal" to do script "\"{exe}\" ssh {alias}""#),
-            ])
-            .spawn()
-            .map(|_| ());
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let res = Command::new("x-terminal-emulator")
-            .args(["-e", &exe, "ssh", alias])
-            .spawn()
-            .map(|_| ());
-
-        match res {
-            Ok(()) => self.status = format!("Native SSH terminal opened for '{alias}'."),
-            Err(e) => self.log_gui_error(format!("Failed to open native terminal: {e}")),
-        }
+        });
     }
 
     fn clear_server_form(&mut self) {
@@ -677,6 +661,48 @@ impl DplyGui {
                         });
                     }
                 },
+                BgEvent::ExportFilePicked(res) => {
+                    self.file_dialog_open = false;
+                    match res {
+                        Ok(Some(path)) => self.perform_export_to_path(&path),
+                        Ok(None) => {
+                            self.status = self
+                                .lang
+                                .t("Export cancelled.", "Exportação cancelada.")
+                                .into();
+                        }
+                        Err(_) => {
+                            let default_path = std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .join("dplyagent-backup.json")
+                                .display()
+                                .to_string();
+                            self.fallback_file_modal =
+                                Some((FallbackFileMode::Export, default_path));
+                        }
+                    }
+                }
+                BgEvent::ImportFilePicked(res) => {
+                    self.file_dialog_open = false;
+                    match res {
+                        Ok(Some(path)) => self.prepare_import_from_path(&path),
+                        Ok(None) => {
+                            self.status = self
+                                .lang
+                                .t("Import cancelled.", "Importação cancelada.")
+                                .into();
+                        }
+                        Err(_) => {
+                            let default_path = std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .join("dplyagent-backup.json")
+                                .display()
+                                .to_string();
+                            self.fallback_file_modal =
+                                Some((FallbackFileMode::Import, default_path));
+                        }
+                    }
+                }
             }
         }
     }
@@ -744,6 +770,8 @@ impl eframe::App for DplyGui {
         });
 
         self.ui_confirm_remove_server_modal(ctx);
+        self.ui_confirm_import_conflict_modal(ctx);
+        self.ui_fallback_file_path_modal(ctx);
     }
 }
 
@@ -1020,11 +1048,443 @@ impl DplyGui {
             self.confirm_remove_server = None;
         }
     }
+
+    fn trigger_export_json_dialog(&mut self, egui_ctx: egui::Context) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let lang = self.lang;
+        self.status = lang
+            .t(
+                "Select destination file to export JSON...",
+                "Selecione o destino para salvar o arquivo JSON...",
+            )
+            .into();
+        let title = lang
+            .t(
+                "Export Servers & Applications (JSON)",
+                "Exportar Servidores e Aplicações (JSON)",
+            )
+            .to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = pick_save_json_file(&title, "dplyagent-backup.json");
+            let _ = tx.send(BgEvent::ExportFilePicked(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn trigger_import_json_dialog(&mut self, egui_ctx: egui::Context) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let lang = self.lang;
+        self.status = lang
+            .t(
+                "Select JSON file to import...",
+                "Selecione o arquivo JSON para importar...",
+            )
+            .into();
+        let title = lang
+            .t(
+                "Import Servers & Applications (JSON)",
+                "Importar Servidores e Aplicações (JSON)",
+            )
+            .to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = pick_open_json_file(&title);
+            let _ = tx.send(BgEvent::ImportFilePicked(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn perform_export_to_path(&mut self, raw_path: &Path) {
+        match Database::open_default() {
+            Ok(db) => self.perform_export_from_db(&db, raw_path),
+            Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
+        }
+    }
+
+    fn perform_export_from_db(&mut self, db: &Database, raw_path: &Path) {
+        let mut path = raw_path.to_path_buf();
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+        match db.export_to_file(&path) {
+            Ok(bundle) => {
+                let audit_msg = format!(
+                    "Exported {} server(s) and {} app(s) to '{}'.",
+                    bundle.servers.len(),
+                    bundle.apps.len(),
+                    path.display()
+                );
+                if let Ok(logger) = AuditLogger::next_to_binary() {
+                    let _ = logger.log("GUI", &audit_msg);
+                }
+                self.status = match self.lang {
+                    Lang::En => format!(
+                        "Exported {} server(s) and {} application(s) to '{}'.",
+                        bundle.servers.len(),
+                        bundle.apps.len(),
+                        path.display()
+                    ),
+                    Lang::PtBr => format!(
+                        "Exportado com sucesso: {} servidor(es) e {} aplicação(ões) em '{}'.",
+                        bundle.servers.len(),
+                        bundle.apps.len(),
+                        path.display()
+                    ),
+                };
+                self.refresh_audit_log();
+            }
+            Err(e) => {
+                let msg = match self.lang {
+                    Lang::En => format!("Failed to export JSON: {e:#}"),
+                    Lang::PtBr => format!("Falha ao exportar JSON: {e:#}"),
+                };
+                self.log_gui_error(msg);
+            }
+        }
+    }
+
+    fn prepare_import_from_path(&mut self, path: &Path) {
+        match Database::open_default() {
+            Ok(db) => self.prepare_import_into_db(&db, path, true),
+            Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
+        }
+    }
+
+    fn prepare_import_into_db(&mut self, db: &Database, path: &Path, check_os_keyring: bool) {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = match self.lang {
+                    Lang::En => format!("Failed to read '{}': {e}", path.display()),
+                    Lang::PtBr => format!("Falha ao ler '{}': {e}", path.display()),
+                };
+                self.log_gui_error(msg);
+                return;
+            }
+        };
+
+        let bundle = match ExportBundle::from_json_str(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = match self.lang {
+                    Lang::En => format!("Invalid JSON file '{}': {e:#}", path.display()),
+                    Lang::PtBr => format!("Arquivo JSON inválido '{}': {e:#}", path.display()),
+                };
+                self.log_gui_error(msg);
+                return;
+            }
+        };
+
+        match db.find_bundle_conflicts(&bundle) {
+            Ok((srv_conflicts, app_conflicts)) => {
+                if srv_conflicts.is_empty() && app_conflicts.is_empty() {
+                    self.apply_import_into_db(db, &bundle, path, false, check_os_keyring);
+                } else {
+                    self.pending_import_conflict = Some(PendingImportConflict {
+                        path: path.to_path_buf(),
+                        bundle,
+                        srv_conflicts,
+                        app_conflicts,
+                    });
+                }
+            }
+            Err(e) => {
+                let msg = match self.lang {
+                    Lang::En => format!("Invalid export data: {e:#}"),
+                    Lang::PtBr => format!("Dados de importação inválidos: {e:#}"),
+                };
+                self.log_gui_error(msg);
+            }
+        }
+    }
+
+    fn format_import_status(&self, report: &ImportReport) -> String {
+        match self.lang {
+            Lang::En => {
+                let mut msg = format!(
+                    "Imported JSON: servers (+{} added, ~{} updated, ={} kept), apps (+{} added, ~{} updated, ={} kept).",
+                    report.servers_added,
+                    report.servers_updated,
+                    report.servers_skipped,
+                    report.apps_added,
+                    report.apps_updated,
+                    report.apps_skipped,
+                );
+                if !report.servers_missing_credentials.is_empty() {
+                    msg.push_str(&format!(
+                        " Set password via Edit for: {}.",
+                        report.servers_missing_credentials.join(", ")
+                    ));
+                }
+                msg
+            }
+            Lang::PtBr => {
+                let mut msg = format!(
+                    "JSON importado: servidores (+{} novos, ~{} atualizados, ={} mantidos), aplicações (+{} novas, ~{} atualizadas, ={} mantidas).",
+                    report.servers_added,
+                    report.servers_updated,
+                    report.servers_skipped,
+                    report.apps_added,
+                    report.apps_updated,
+                    report.apps_skipped,
+                );
+                if !report.servers_missing_credentials.is_empty() {
+                    msg.push_str(&format!(
+                        " Cadastre a senha em Editar para: {}.",
+                        report.servers_missing_credentials.join(", ")
+                    ));
+                }
+                msg
+            }
+        }
+    }
+
+    fn apply_import_into_db(
+        &mut self,
+        db: &Database,
+        bundle: &ExportBundle,
+        source_path: &Path,
+        overwrite: bool,
+        check_os_keyring: bool,
+    ) {
+        match db.import_bundle(bundle, overwrite) {
+            Ok(mut report) => {
+                if check_os_keyring && !report.servers_missing_credentials.is_empty() {
+                    let mut still_missing = Vec::new();
+                    for alias in &report.servers_missing_credentials {
+                        let key = secrets::credential_key_for_server(alias);
+                        if matches!(secrets::get_secret(&key), Ok(Some(ref s)) if !s.is_empty()) {
+                            let _ = db.update_server(
+                                alias,
+                                &UpdateServer {
+                                    credential_key: Some(Some(key)),
+                                    ..Default::default()
+                                },
+                            );
+                        } else {
+                            still_missing.push(alias.clone());
+                        }
+                    }
+                    report.servers_missing_credentials = still_missing;
+                }
+
+                let audit_msg = format!(
+                    "Imported JSON from '{}' (overwrite={}): +{} / ~{} servers, +{} / ~{} apps.",
+                    source_path.display(),
+                    overwrite,
+                    report.servers_added,
+                    report.servers_updated,
+                    report.apps_added,
+                    report.apps_updated
+                );
+                if let Ok(logger) = AuditLogger::next_to_binary() {
+                    let _ = logger.log("GUI", &audit_msg);
+                }
+
+                self.reload_data_from(db);
+                self.status = self.format_import_status(&report);
+                self.refresh_audit_log();
+            }
+            Err(e) => {
+                let msg = match self.lang {
+                    Lang::En => format!("Failed to import JSON: {e:#}"),
+                    Lang::PtBr => format!("Falha ao importar JSON: {e:#}"),
+                };
+                self.log_gui_error(msg);
+            }
+        }
+    }
+
+    fn ui_export_import_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
+        ui.horizontal_wrapped(|ui| {
+            let export_btn = ui
+                .add_enabled(
+                    !self.file_dialog_open,
+                    egui::Button::new(lang.t("📤 Export JSON", "📤 Exportar JSON")),
+                )
+                .on_hover_text(lang.t(
+                    "Export all servers and applications to a portable JSON file (never exposes OS keyring passwords).",
+                    "Exporta todos os servidores e aplicações para um arquivo JSON portável (sem expor senhas do cofre do SO).",
+                ));
+            if export_btn.clicked() {
+                self.trigger_export_json_dialog(ctx.clone());
+            }
+
+            let import_btn = ui
+                .add_enabled(
+                    !self.file_dialog_open,
+                    egui::Button::new(lang.t("📥 Import JSON", "📥 Importar JSON")),
+                )
+                .on_hover_text(lang.t(
+                    "Import servers and applications from a JSON file exported on another computer.",
+                    "Importa servidores e aplicações de um arquivo JSON exportado em outro computador.",
+                ));
+            if import_btn.clicked() {
+                self.trigger_import_json_dialog(ctx.clone());
+            }
+        });
+    }
+
+    fn ui_confirm_import_conflict_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_import_conflict.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut open = true;
+        let mut action_overwrite: Option<bool> = None;
+        let mut cancel = false;
+
+        egui::Window::new(lang.t("Import JSON — Existing Items Found", "Importar JSON — Itens Já Existentes"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(match lang {
+                    Lang::En => format!(
+                        "File '{}' contains {} server(s) and {} application(s).",
+                        pending.path.display(),
+                        pending.bundle.servers.len(),
+                        pending.bundle.apps.len()
+                    ),
+                    Lang::PtBr => format!(
+                        "O arquivo '{}' contém {} servidor(es) e {} aplicação(ões).",
+                        pending.path.display(),
+                        pending.bundle.servers.len(),
+                        pending.bundle.apps.len()
+                    ),
+                });
+                ui.add_space(4.0);
+
+                if !pending.srv_conflicts.is_empty() {
+                    ui.label(format!(
+                        "{}: {}",
+                        lang.t("Existing server(s)", "Servidor(es) já cadastrado(s)"),
+                        pending.srv_conflicts.join(", ")
+                    ));
+                }
+                if !pending.app_conflicts.is_empty() {
+                    ui.label(format!(
+                        "{}: {}",
+                        lang.t("Existing application(s)", "Aplicação(ões) já cadastrada(s)"),
+                        pending.app_conflicts.join(", ")
+                    ));
+                }
+
+                ui.add_space(6.0);
+                ui.weak(lang.t(
+                    "Note: Overwriting updates host/paths/hooks while preserving passwords already saved in this computer's OS keyring.",
+                    "Nota: Sobrescrever atualiza host, caminhos e hooks preservando as senhas já salvas no cofre deste computador.",
+                ));
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(lang.t(
+                            "🔄 Overwrite existing & add new",
+                            "🔄 Sobrescrever existentes e adicionar novos",
+                        ))
+                        .clicked()
+                    {
+                        action_overwrite = Some(true);
+                    }
+                    if ui
+                        .button(lang.t(
+                            "➕ Add new only (keep existing)",
+                            "➕ Apenas adicionar novos (manter existentes)",
+                        ))
+                        .clicked()
+                    {
+                        action_overwrite = Some(false);
+                    }
+                    if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if let Some(overwrite) = action_overwrite {
+            self.pending_import_conflict = None;
+            match Database::open_default() {
+                Ok(db) => {
+                    self.apply_import_into_db(&db, &pending.bundle, &pending.path, overwrite, true)
+                }
+                Err(e) => self.log_gui_error(format!("Error opening database: {e:#}")),
+            }
+        } else if cancel || !open {
+            self.pending_import_conflict = None;
+        }
+    }
+
+    fn ui_fallback_file_path_modal(&mut self, ctx: &egui::Context) {
+        let Some((mode, mut path_input)) = self.fallback_file_modal.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+
+        let title = match mode {
+            FallbackFileMode::Export => lang.t("Export JSON File", "Exportar Arquivo JSON"),
+            FallbackFileMode::Import => lang.t("Import JSON File", "Importar Arquivo JSON"),
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(lang.t("JSON file path:", "Caminho do arquivo JSON:"));
+                ui.add(egui::TextEdit::singleline(&mut path_input).desired_width(420.0));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let action_label = match mode {
+                        FallbackFileMode::Export => lang.t("📤 Save JSON", "📤 Salvar JSON"),
+                        FallbackFileMode::Import => lang.t("📥 Import JSON", "📥 Importar JSON"),
+                    };
+                    if ui.button(action_label).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.fallback_file_modal = None;
+            let trimmed = path_input.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                match mode {
+                    FallbackFileMode::Export => self.perform_export_to_path(&p),
+                    FallbackFileMode::Import => self.prepare_import_from_path(&p),
+                }
+            }
+        } else if cancel || !open {
+            self.fallback_file_modal = None;
+        } else {
+            self.fallback_file_modal = Some((mode, path_input));
+        }
+    }
+
     fn ui_servers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.lang;
         ui.columns(2, |cols| {
             // Left column: registered servers list + LAN SSH scanner
             cols[0].heading(lang.t("VPS Servers", "Servidores VPS"));
+            cols[0].add_space(4.0);
+            self.ui_export_import_bar(&mut cols[0], ctx);
             cols[0].add_space(4.0);
 
             cols[0].horizontal(|ui| {
@@ -1405,6 +1865,8 @@ impl DplyGui {
         ui.columns(2, |cols| {
             // Left column: registered applications list
             cols[0].heading(lang.t("Applications", "Aplicações"));
+            cols[0].add_space(4.0);
+            self.ui_export_import_bar(&mut cols[0], ctx);
             cols[0].add_space(6.0);
 
             egui::ScrollArea::vertical()
@@ -2388,6 +2850,259 @@ fn test_status_button(
     }
 }
 
+fn pick_save_json_file(title: &str, default_name: &str) -> std::result::Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        win32_file_dialog(title, Some(default_name), true)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_name = default_name.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            r#"POSIX path of (choose file name with prompt "{escaped_title}" default name "{escaped_name}")"#
+        );
+        match Command::new("osascript").args(["-e", &script]).output() {
+            Ok(out) if out.status.success() => {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if p.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(p)))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("osascript unavailable: {e}")),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_file_dialog(title, Some(default_name), true)
+    }
+}
+
+fn pick_open_json_file(title: &str) -> std::result::Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        win32_file_dialog(title, None, false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            r#"POSIX path of (choose file with prompt "{escaped_title}" of type {{"json", "public.json"}})"#
+        );
+        match Command::new("osascript").args(["-e", &script]).output() {
+            Ok(out) if out.status.success() => {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if p.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(p)))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("osascript unavailable: {e}")),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_file_dialog(title, None, false)
+    }
+}
+
+#[cfg(windows)]
+fn win32_file_dialog(
+    title: &str,
+    default_name: Option<&str>,
+    save: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OPENFILENAMEW {
+        lStructSize: u32,
+        hwndOwner: *mut std::ffi::c_void,
+        hInstance: *mut std::ffi::c_void,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: *mut std::ffi::c_void,
+        lpTemplateName: *const u16,
+        pvReserved: *mut std::ffi::c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter: Vec<u16> = "JSON (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+
+    let mut file_buf = vec![0u16; 4096];
+    if let Some(name) = default_name {
+        let encoded: Vec<u16> = name.encode_utf16().collect();
+        let len = encoded.len().min(file_buf.len() - 1);
+        file_buf[..len].copy_from_slice(&encoded[..len]);
+    }
+
+    let flags = if save {
+        OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    } else {
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    };
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: ptr::null_mut(),
+        hInstance: ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrFileTitle: ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: ptr::null(),
+        lpstrTitle: title_wide.as_ptr(),
+        Flags: flags,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: def_ext.as_ptr(),
+        lCustData: 0,
+        lpfnHook: ptr::null_mut(),
+        lpTemplateName: ptr::null(),
+        pvReserved: ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+
+    if ok != 0 {
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let path_os = OsString::from_wide(&file_buf[..end]);
+        Ok(Some(PathBuf::from(path_os)))
+    } else {
+        let err_code = unsafe { CommDlgExtendedError() };
+        if err_code == 0 {
+            Ok(None)
+        } else {
+            Err(format!("Win32 file dialog failed with error 0x{err_code:x}"))
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_file_dialog(
+    title: &str,
+    default_name: Option<&str>,
+    save: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if Command::new("zenity")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        let mut cmd = Command::new("zenity");
+        cmd.arg("--file-selection")
+            .arg(format!("--title={title}"))
+            .arg("--file-filter=JSON (*.json) | *.json")
+            .arg("--file-filter=* | *");
+        if save {
+            cmd.arg("--save").arg("--confirm-overwrite");
+            if let Some(name) = default_name {
+                cmd.arg(format!("--filename={name}"));
+            }
+        }
+        return match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if p.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(p)))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("zenity failed: {e}")),
+        };
+    }
+
+    if Command::new("kdialog")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        let start = default_name
+            .map(|n| format!("./{n}"))
+            .unwrap_or_else(|| ".".to_string());
+        let mode_arg = if save {
+            "--getsavefilename"
+        } else {
+            "--getopenfilename"
+        };
+        return match Command::new("kdialog")
+            .args([mode_arg, &start, "*.json", "--title", title])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if p.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(p)))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("kdialog failed: {e}")),
+        };
+    }
+
+    Err("no native Linux file dialog helper (zenity/kdialog) installed".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2443,6 +3158,9 @@ mod tests {
             scan_results: Vec::new(),
             test_states: HashMap::new(),
             confirm_remove_server: None,
+            file_dialog_open: false,
+            pending_import_conflict: None,
+            fallback_file_modal: None,
             update_state: UpdateUiState::Idle,
             pending_close_for_restart: false,
         }
@@ -2676,5 +3394,95 @@ mod tests {
             paused_delay > Duration::from_secs(1),
             "expected no 1s repaint when auto-refresh is disabled, got {paused_delay:?}"
         );
+    }
+
+    #[test]
+    fn gui_export_and_import_workflow_handles_clean_and_conflicting_imports() {
+        let dir = tempdir().unwrap();
+        let db_a = Database::open(&dir.path().join("machine_a.db")).unwrap();
+        let srv = db_a
+            .add_server(&NewServer {
+                alias: "vps-main".into(),
+                host: "198.51.100.42".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: AuthType::Password,
+                key_path: None,
+                credential_key: Some("server:vps-main".into()),
+            })
+            .unwrap();
+        db_a.add_app(&NewApp {
+            name: "portal".into(),
+            server_id: srv.id,
+            local_path: "./portal".into(),
+            remote_path: "/var/www/portal".into(),
+            deploy_method: "sftp".into(),
+            pre_deploy_local: Some("npm run build".into()),
+            pre_deploy_remote: None,
+            post_deploy_remote: Some("pm2 reload portal".into()),
+            post_deploy_local: None,
+            log_command: Some("pm2 logs portal --lines 100".into()),
+        })
+        .unwrap();
+
+        let mut gui_a = new_test_gui();
+        gui_a.reload_data_from(&db_a);
+
+        // Export without extension auto-appends .json
+        let export_file_no_ext = dir.path().join("my-dply-export");
+        gui_a.perform_export_from_db(&db_a, &export_file_no_ext);
+        let export_file = dir.path().join("my-dply-export.json");
+        assert!(export_file.exists());
+
+        // Clean import on Machine B succeeds immediately with no conflict modal
+        let db_b = Database::open(&dir.path().join("machine_b.db")).unwrap();
+        let mut gui_b = new_test_gui();
+        gui_b.prepare_import_into_db(&db_b, &export_file, false);
+        assert!(gui_b.pending_import_conflict.is_none());
+        assert_eq!(gui_b.servers.len(), 1);
+        assert_eq!(gui_b.apps.len(), 1);
+        assert_eq!(gui_b.apps[0].name, "portal");
+        assert!(gui_b.status.contains("vps-main"));
+
+        // Re-importing on Machine B detects conflict and opens conflict state instead of silently overwriting
+        gui_b.prepare_import_into_db(&db_b, &export_file, false);
+        let pending = gui_b
+            .pending_import_conflict
+            .clone()
+            .expect("conflict modal state should be populated");
+        assert_eq!(pending.srv_conflicts, vec!["vps-main".to_string()]);
+        assert_eq!(pending.app_conflicts, vec!["portal".to_string()]);
+
+        // Render both Servers tab (with Export/Import buttons) and Conflict Modal in headless egui
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(780.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                gui_b.ui_servers(ui, ctx);
+            });
+            gui_b.ui_confirm_import_conflict_modal(ctx);
+        });
+
+        let mut saw_export_btn = false;
+        let mut saw_import_btn = false;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                let s = t.galley.text();
+                if s.contains("Exportar JSON") {
+                    saw_export_btn = true;
+                }
+                if s.contains("Importar JSON") {
+                    saw_import_btn = true;
+                }
+            }
+        }
+        assert!(saw_export_btn, "Exportar JSON button should render");
+        assert!(saw_import_btn, "Importar JSON button should render");
     }
 }

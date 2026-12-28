@@ -113,6 +113,8 @@ dply                                            # Abre a interface gráfica (GUI
 dply ui                                         # Abre a interface gráfica explicitamente
 dply --agent                                    # Imprime o manual estruturado para agentes de IA
 dply prompt [--server <alias>] [--app <nome>]   # Gera prompt pronto para copiar no agente
+dply export [backup.json]                       # Exporta servidores e aplicações para JSON (sem credenciais)
+dply import <backup.json> [--overwrite]         # Importa servidores e aplicações de um arquivo JSON
 ```
 
 ### Servidores

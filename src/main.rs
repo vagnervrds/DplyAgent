@@ -9,6 +9,7 @@ mod net_scan;
 mod secrets;
 mod sftp_ops;
 mod ssh;
+mod terminal;
 mod updater;
 
 use anyhow::{Context, Result, anyhow};
@@ -281,6 +282,77 @@ async fn run_cli_command(command: Commands, logger: &AuditLogger) -> Result<()> 
                     res.latest_build,
                     updated_path.display()
                 );
+            }
+            Ok(())
+        }
+        Commands::Export { file } => {
+            if let Some(mut path) = file {
+                if path.extension().is_none() {
+                    path.set_extension("json");
+                }
+                let _ = logger.log("CLI", &format!("export {}", path.display()));
+                let bundle = db.export_to_file(&path)?;
+                println!(
+                    "Exportado com sucesso: {} servidor(es) e {} aplicação(ões) em '{}'.",
+                    bundle.servers.len(),
+                    bundle.apps.len(),
+                    path.display()
+                );
+            } else {
+                let _ = logger.log("CLI", "export (stdout)");
+                println!("{}", db.export_json_pretty()?);
+            }
+            Ok(())
+        }
+        Commands::Import {
+            file,
+            overwrite,
+            json,
+        } => {
+            let _ = logger.log(
+                "CLI",
+                &format!("import {} (overwrite={overwrite})", file.display()),
+            );
+            let mut report = db.import_from_file(&file, overwrite)?;
+
+            if !report.servers_missing_credentials.is_empty() {
+                let mut still_missing = Vec::new();
+                for alias in &report.servers_missing_credentials {
+                    let key = secrets::credential_key_for_server(alias);
+                    if matches!(secrets::get_secret(&key), Ok(Some(ref s)) if !s.is_empty()) {
+                        let _ = db.update_server(
+                            alias,
+                            &UpdateServer {
+                                credential_key: Some(Some(key)),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        still_missing.push(alias.clone());
+                    }
+                }
+                report.servers_missing_credentials = still_missing;
+            }
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Importação concluída de '{}': servidores (+{} novos, ~{} atualizados, ={} mantidos), aplicações (+{} novas, ~{} atualizadas, ={} mantidas).",
+                    file.display(),
+                    report.servers_added,
+                    report.servers_updated,
+                    report.servers_skipped,
+                    report.apps_added,
+                    report.apps_updated,
+                    report.apps_skipped
+                );
+                if !report.servers_missing_credentials.is_empty() {
+                    println!(
+                        "Nota de segurança: cadastre a senha/passphrase neste computador via GUI (Editar) ou `dply server edit <alias> --update-credential` para: {}.",
+                        report.servers_missing_credentials.join(", ")
+                    );
+                }
             }
             Ok(())
         }

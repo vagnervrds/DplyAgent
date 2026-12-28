@@ -113,6 +113,8 @@ dply                                            # Launch the graphical user inte
 dply ui                                         # Launch the GUI explicitly
 dply --agent                                    # Print the structured manual for AI agents
 dply prompt [--server <alias>] [--app <name>]   # Generate a ready-to-paste prompt for your AI agent
+dply export [backup.json]                       # Export servers and applications to JSON (never exports credentials)
+dply import <backup.json> [--overwrite]         # Import servers and applications from a JSON file
 ```
 
 ### Servers

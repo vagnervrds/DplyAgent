@@ -1,8 +1,12 @@
-use crate::models::{App, AuthType, DeployRecord, NewApp, NewServer, Server, UpdateApp, UpdateServer};
+use crate::models::{
+    App, AuthType, DeployRecord, ExportBundle, ExportedApp, ExportedServer, ImportReport, NewApp,
+    NewServer, Server, UpdateApp, UpdateServer, EXPORT_FORMAT_ID, EXPORT_SCHEMA_VERSION,
+};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -487,6 +491,336 @@ impl Database {
         }
         Ok(out)
     }
+
+    // --- Export / Import JSON ---
+
+    pub fn export_bundle(&self) -> Result<ExportBundle> {
+        let servers = self
+            .list_servers()?
+            .iter()
+            .map(ExportedServer::from)
+            .collect();
+        let apps = self
+            .list_apps(None)?
+            .iter()
+            .map(ExportedApp::from)
+            .collect();
+        Ok(ExportBundle {
+            format: EXPORT_FORMAT_ID.to_string(),
+            version: EXPORT_SCHEMA_VERSION,
+            exported_at: Self::now_iso(),
+            servers,
+            apps,
+        })
+    }
+
+    pub fn export_json_pretty(&self) -> Result<String> {
+        let bundle = self.export_bundle()?;
+        serde_json::to_string_pretty(&bundle).context("failed to serialize export bundle to JSON")
+    }
+
+    pub fn export_to_file(&self, path: &Path) -> Result<ExportBundle> {
+        let bundle = self.export_bundle()?;
+        let json = serde_json::to_string_pretty(&bundle)
+            .context("failed to serialize export bundle to JSON")?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create parent directory {}", parent.display())
+                })?;
+            }
+        }
+        fs::write(path, json)
+            .with_context(|| format!("failed to write export file {}", path.display()))?;
+        Ok(bundle)
+    }
+
+    pub fn validate_bundle(bundle: &ExportBundle) -> Result<()> {
+        if !bundle.format.is_empty() && bundle.format != EXPORT_FORMAT_ID {
+            return Err(anyhow!(
+                "unsupported JSON format '{}' (expected '{}')",
+                bundle.format,
+                EXPORT_FORMAT_ID
+            ));
+        }
+        if bundle.version == 0 || bundle.version > EXPORT_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "unsupported export schema version {} (supported: 1..={})",
+                bundle.version,
+                EXPORT_SCHEMA_VERSION
+            ));
+        }
+
+        let mut seen_servers = HashSet::new();
+        for s in &bundle.servers {
+            let alias = s.alias.trim();
+            if alias.is_empty() {
+                return Err(anyhow!("exported server has an empty alias"));
+            }
+            if s.host.trim().is_empty() {
+                return Err(anyhow!("server '{}' has an empty host", alias));
+            }
+            if s.username.trim().is_empty() {
+                return Err(anyhow!("server '{}' has an empty username", alias));
+            }
+            if !seen_servers.insert(alias.to_string()) {
+                return Err(anyhow!("duplicate server alias '{}' in JSON file", alias));
+            }
+        }
+
+        let mut seen_apps = HashSet::new();
+        for a in &bundle.apps {
+            let name = a.name.trim();
+            if name.is_empty() {
+                return Err(anyhow!("exported application has an empty name"));
+            }
+            if a.server_alias.trim().is_empty() {
+                return Err(anyhow!("application '{}' has an empty server_alias", name));
+            }
+            if a.local_path.trim().is_empty() {
+                return Err(anyhow!("application '{}' has an empty local_path", name));
+            }
+            if a.remote_path.trim().is_empty() {
+                return Err(anyhow!("application '{}' has an empty remote_path", name));
+            }
+            if !seen_apps.insert(name.to_string()) {
+                return Err(anyhow!(
+                    "duplicate application name '{}' in JSON file",
+                    name
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns `(conflicting_server_aliases, conflicting_app_names)` that already exist locally.
+    pub fn find_bundle_conflicts(&self, bundle: &ExportBundle) -> Result<(Vec<String>, Vec<String>)> {
+        Self::validate_bundle(bundle)?;
+
+        let existing_servers: HashSet<String> = self
+            .list_servers()?
+            .into_iter()
+            .map(|s| s.alias)
+            .collect();
+        let existing_apps: HashSet<String> = self
+            .list_apps(None)?
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+
+        let srv_conflicts = bundle
+            .servers
+            .iter()
+            .map(|s| s.alias.trim().to_string())
+            .filter(|alias| existing_servers.contains(alias))
+            .collect();
+
+        let app_conflicts = bundle
+            .apps
+            .iter()
+            .map(|a| a.name.trim().to_string())
+            .filter(|name| existing_apps.contains(name))
+            .collect();
+
+        Ok((srv_conflicts, app_conflicts))
+    }
+
+    /// Atomically imports servers and applications from `bundle`.
+    /// When `overwrite` is true, existing servers/apps are updated while preserving any local `credential_key`.
+    /// When `overwrite` is false, existing servers/apps are kept unchanged (`*_skipped`).
+    pub fn import_bundle(&self, bundle: &ExportBundle, overwrite: bool) -> Result<ImportReport> {
+        Self::validate_bundle(bundle)?;
+
+        let mut report = ImportReport::default();
+        let now = Self::now_iso();
+
+        let existing_servers: HashMap<String, Server> = self
+            .list_servers()?
+            .into_iter()
+            .map(|s| (s.alias.clone(), s))
+            .collect();
+        let existing_apps: HashMap<String, App> = self
+            .list_apps(None)?
+            .into_iter()
+            .map(|a| (a.name.clone(), a))
+            .collect();
+
+        let opt_clean = |v: &Option<String>| -> Option<String> {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+
+        let tx = self.conn.unchecked_transaction()?;
+
+        let mut server_ids: HashMap<String, i64> = existing_servers
+            .iter()
+            .map(|(alias, srv)| (alias.clone(), srv.id))
+            .collect();
+
+        for s in &bundle.servers {
+            let alias = s.alias.trim().to_string();
+            let host = s.host.trim().to_string();
+            let username = s.username.trim().to_string();
+            let key_path = opt_clean(&s.key_path);
+
+            if let Some(existing) = existing_servers.get(&alias) {
+                if overwrite {
+                    tx.execute(
+                        r#"
+                        UPDATE servers
+                        SET host = ?1, port = ?2, username = ?3, auth_type = ?4, key_path = ?5, updated_at = ?6
+                        WHERE id = ?7
+                        "#,
+                        params![
+                            host,
+                            s.port as i64,
+                            username,
+                            s.auth_type.as_str(),
+                            key_path,
+                            now,
+                            existing.id
+                        ],
+                    )
+                    .with_context(|| format!("failed to update server '{alias}' during import"))?;
+                    report.servers_updated += 1;
+
+                    if existing.credential_key.is_none()
+                        && (s.has_credential || s.auth_type == AuthType::Password)
+                    {
+                        report.servers_missing_credentials.push(alias);
+                    }
+                } else {
+                    report.servers_skipped += 1;
+                }
+            } else {
+                tx.execute(
+                    r#"
+                    INSERT INTO servers (alias, host, port, username, auth_type, key_path, credential_key, created_at, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)
+                    "#,
+                    params![
+                        alias,
+                        host,
+                        s.port as i64,
+                        username,
+                        s.auth_type.as_str(),
+                        key_path,
+                        now,
+                        now
+                    ],
+                )
+                .with_context(|| format!("failed to insert server '{alias}' during import"))?;
+                let id = tx.last_insert_rowid();
+                server_ids.insert(alias.clone(), id);
+                report.servers_added += 1;
+
+                if s.has_credential || s.auth_type == AuthType::Password {
+                    report.servers_missing_credentials.push(alias);
+                }
+            }
+        }
+
+        for a in &bundle.apps {
+            let name = a.name.trim().to_string();
+            let srv_alias = a.server_alias.trim();
+            let Some(&srv_id) = server_ids.get(srv_alias) else {
+                return Err(anyhow!(
+                    "application '{}' references server '{}', which is neither in the JSON file nor registered locally",
+                    name,
+                    srv_alias
+                ));
+            };
+
+            let local_path = a.local_path.trim().to_string();
+            let remote_path = a.remote_path.trim().to_string();
+            let method = {
+                let m = a.deploy_method.trim();
+                if m.is_empty() {
+                    "sftp".to_string()
+                } else {
+                    m.to_string()
+                }
+            };
+            let pre_local = opt_clean(&a.pre_deploy_local);
+            let pre_remote = opt_clean(&a.pre_deploy_remote);
+            let post_remote = opt_clean(&a.post_deploy_remote);
+            let post_local = opt_clean(&a.post_deploy_local);
+            let log_cmd = opt_clean(&a.log_command);
+
+            if let Some(existing) = existing_apps.get(&name) {
+                if overwrite {
+                    tx.execute(
+                        r#"
+                        UPDATE apps
+                        SET server_id = ?1, local_path = ?2, remote_path = ?3, deploy_method = ?4,
+                            pre_deploy_local = ?5, pre_deploy_remote = ?6, post_deploy_remote = ?7, post_deploy_local = ?8,
+                            log_command = ?9, updated_at = ?10
+                        WHERE id = ?11
+                        "#,
+                        params![
+                            srv_id,
+                            local_path,
+                            remote_path,
+                            method,
+                            pre_local,
+                            pre_remote,
+                            post_remote,
+                            post_local,
+                            log_cmd,
+                            now,
+                            existing.id
+                        ],
+                    )
+                    .with_context(|| {
+                        format!("failed to update application '{name}' during import")
+                    })?;
+                    report.apps_updated += 1;
+                } else {
+                    report.apps_skipped += 1;
+                }
+            } else {
+                tx.execute(
+                    r#"
+                    INSERT INTO apps (
+                        name, server_id, local_path, remote_path, deploy_method,
+                        pre_deploy_local, pre_deploy_remote, post_deploy_remote, post_deploy_local,
+                        log_command, created_at, updated_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    "#,
+                    params![
+                        name,
+                        srv_id,
+                        local_path,
+                        remote_path,
+                        method,
+                        pre_local,
+                        pre_remote,
+                        post_remote,
+                        post_local,
+                        log_cmd,
+                        now,
+                        now
+                    ],
+                )
+                .with_context(|| format!("failed to insert application '{name}' during import"))?;
+                report.apps_added += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub fn import_from_file(&self, path: &Path, overwrite: bool) -> Result<ImportReport> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read JSON file {}", path.display()))?;
+        let bundle = ExportBundle::from_json_str(&raw)?;
+        self.import_bundle(&bundle, overwrite)
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +1136,204 @@ mod tests {
         assert!(
             elapsed.as_secs() < 5,
             "bulk insert + query of 200 apps took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn export_and_import_roundtrip_across_databases_without_leaking_secrets() {
+        let dir = tempdir().unwrap();
+        let db_src = Database::open(&dir.path().join("src.db")).unwrap();
+
+        let srv1 = db_src
+            .add_server(&NewServer {
+                alias: "vps-prod".into(),
+                host: "203.0.113.10".into(),
+                port: 2222,
+                username: "ubuntu".into(),
+                auth_type: AuthType::Password,
+                key_path: None,
+                credential_key: Some("server:vps-prod".into()),
+            })
+            .unwrap();
+        let srv2 = db_src
+            .add_server(&NewServer {
+                alias: "vps-key".into(),
+                host: "203.0.113.20".into(),
+                port: 22,
+                username: "deploy".into(),
+                auth_type: AuthType::SshKey,
+                key_path: Some("~/.ssh/id_ed25519".into()),
+                credential_key: None,
+            })
+            .unwrap();
+
+        db_src
+            .add_app(&NewApp {
+                name: "backend-api".into(),
+                server_id: srv1.id,
+                local_path: "D:/Projects/backend-api".into(),
+                remote_path: "/var/www/backend-api".into(),
+                deploy_method: "sftp".into(),
+                pre_deploy_local: Some("cargo build --release".into()),
+                pre_deploy_remote: Some("mkdir -p /var/www/backend-api".into()),
+                post_deploy_remote: Some("systemctl restart backend-api".into()),
+                post_deploy_local: None,
+                log_command: Some("journalctl -u backend-api -n 100".into()),
+            })
+            .unwrap();
+        db_src
+            .add_app(&NewApp {
+                name: "landing-page".into(),
+                server_id: srv2.id,
+                local_path: "D:/Projects/landing".into(),
+                remote_path: "/var/www/landing".into(),
+                deploy_method: "sftp".into(),
+                pre_deploy_local: None,
+                pre_deploy_remote: None,
+                post_deploy_remote: None,
+                post_deploy_local: None,
+                log_command: None,
+            })
+            .unwrap();
+
+        let export_path = dir.path().join("dplyagent-backup.json");
+        let exported = db_src.export_to_file(&export_path).unwrap();
+        assert_eq!(exported.servers.len(), 2);
+        assert_eq!(exported.apps.len(), 2);
+
+        let raw_json = fs::read_to_string(&export_path).unwrap();
+        assert!(!raw_json.contains("server:vps-prod"));
+        assert!(!raw_json.contains("credential_key"));
+        assert!(raw_json.contains("\"format\": \"dplyagent-export\""));
+
+        // Import into a brand new DB (simulating another computer).
+        let db_dst = Database::open(&dir.path().join("dst.db")).unwrap();
+        let report = db_dst.import_from_file(&export_path, false).unwrap();
+        assert_eq!(report.servers_added, 2);
+        assert_eq!(report.apps_added, 2);
+        assert_eq!(
+            report.servers_missing_credentials,
+            vec!["vps-prod".to_string()]
+        );
+
+        let imported_srv1 = db_dst.get_server_by_alias("vps-prod").unwrap().unwrap();
+        assert_eq!(imported_srv1.host, "203.0.113.10");
+        assert_eq!(imported_srv1.port, 2222);
+        assert_eq!(imported_srv1.auth_type, AuthType::Password);
+        assert!(imported_srv1.credential_key.is_none());
+
+        let imported_app = db_dst.get_app_by_name("backend-api").unwrap().unwrap();
+        assert_eq!(imported_app.server_alias, "vps-prod");
+        assert_eq!(imported_app.server_id, imported_srv1.id);
+        assert_eq!(
+            imported_app.post_deploy_remote.as_deref(),
+            Some("systemctl restart backend-api")
+        );
+    }
+
+    #[test]
+    fn import_conflict_modes_and_preserves_local_credential_key() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("conflict.db")).unwrap();
+
+        let existing_srv = db
+            .add_server(&NewServer {
+                alias: "prod".into(),
+                host: "10.0.0.1".into(),
+                port: 22,
+                username: "root".into(),
+                auth_type: AuthType::Password,
+                key_path: None,
+                credential_key: Some("server:prod".into()),
+            })
+            .unwrap();
+        db.add_app(&NewApp {
+            name: "api".into(),
+            server_id: existing_srv.id,
+            local_path: "./old-local".into(),
+            remote_path: "/old-remote".into(),
+            deploy_method: "sftp".into(),
+            pre_deploy_local: None,
+            pre_deploy_remote: None,
+            post_deploy_remote: None,
+            post_deploy_local: None,
+            log_command: None,
+        })
+        .unwrap();
+
+        // Simulate UTF-8 BOM JSON edited on Windows with updated paths + a new app.
+        let json_with_bom = "\u{feff}{\n\
+            \"format\": \"dplyagent-export\",\n\
+            \"version\": 1,\n\
+            \"servers\": [\n\
+                {\"alias\": \"prod\", \"host\": \"10.0.0.99\", \"port\": 2200, \"username\": \"deploy\", \"auth_type\": \"password\", \"has_credential\": true}\n\
+            ],\n\
+            \"apps\": [\n\
+                {\"name\": \"api\", \"server_alias\": \"prod\", \"local_path\": \"./new-local\", \"remote_path\": \"/new-remote\"},\n\
+                {\"name\": \"worker\", \"server_alias\": \"prod\", \"local_path\": \"./worker\", \"remote_path\": \"/srv/worker\"}\n\
+            ]\n\
+        }";
+        let bundle = ExportBundle::from_json_str(json_with_bom).unwrap();
+
+        let (srv_conf, app_conf) = db.find_bundle_conflicts(&bundle).unwrap();
+        assert_eq!(srv_conf, vec!["prod".to_string()]);
+        assert_eq!(app_conf, vec!["api".to_string()]);
+
+        // 1) overwrite = false -> skips existing, adds only new 'worker'.
+        let rep_skip = db.import_bundle(&bundle, false).unwrap();
+        assert_eq!(rep_skip.servers_skipped, 1);
+        assert_eq!(rep_skip.apps_skipped, 1);
+        assert_eq!(rep_skip.apps_added, 1);
+        assert_eq!(
+            db.get_server_by_alias("prod").unwrap().unwrap().host,
+            "10.0.0.1"
+        );
+        assert_eq!(
+            db.get_app_by_name("api").unwrap().unwrap().remote_path,
+            "/old-remote"
+        );
+        assert!(db.get_app_by_name("worker").unwrap().is_some());
+
+        // 2) overwrite = true -> updates host/paths while keeping local credential_key intact!
+        let rep_over = db.import_bundle(&bundle, true).unwrap();
+        assert_eq!(rep_over.servers_updated, 1);
+        assert_eq!(rep_over.apps_updated, 2);
+        assert!(rep_over.servers_missing_credentials.is_empty());
+
+        let updated_srv = db.get_server_by_alias("prod").unwrap().unwrap();
+        assert_eq!(updated_srv.host, "10.0.0.99");
+        assert_eq!(updated_srv.port, 2200);
+        assert_eq!(
+            updated_srv.credential_key.as_deref(),
+            Some("server:prod"),
+            "existing local keyring reference must be preserved on overwrite"
+        );
+        assert_eq!(
+            db.get_app_by_name("api").unwrap().unwrap().remote_path,
+            "/new-remote"
+        );
+    }
+
+    #[test]
+    fn import_rolls_back_atomically_when_app_references_unknown_server() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("rollback.db")).unwrap();
+
+        let bad_json = r#"{
+            "format": "dplyagent-export",
+            "version": 1,
+            "servers": [
+                {"alias": "valid-srv", "host": "10.0.0.5", "port": 22, "username": "root", "auth_type": "none"}
+            ],
+            "apps": [
+                {"name": "broken-app", "server_alias": "missing-srv", "local_path": "./a", "remote_path": "/b"}
+            ]
+        }"#;
+        let bundle = ExportBundle::from_json_str(bad_json).unwrap();
+        assert!(db.import_bundle(&bundle, true).is_err());
+        assert!(
+            db.list_servers().unwrap().is_empty(),
+            "transaction must roll back server insert when an app fails validation"
         );
     }
 }

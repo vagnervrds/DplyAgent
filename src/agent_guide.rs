@@ -149,6 +149,9 @@ Before asking the user what is configured, run:
   `dply push <alias> <local_src1> [local_src2 ...] <remote_dest> [--json]`
 - Follow app logs: `dply logs <name> [--follow]`
 - Open interactive SSH shell (for human use): `dply ssh <alias>`
+- Export / import servers & applications JSON (never exports credentials):
+  `dply export [backup.json]`
+  `dply import <backup.json> [--overwrite] [--json]`
 - Self-update from GitHub Releases: `dply update [--check] [--json]`
 
 ## 5. Audit Logging
