@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_LOG_SIZE_BYTES: u64 = 1_048_576; // 1 MB
 pub const MAX_ROTATED_FILES: usize = 5;
 
+#[derive(Debug, Clone)]
 pub struct AuditLogger {
     log_dir: PathBuf,
     max_size_bytes: u64,

@@ -6,6 +6,7 @@ param(
     [string[]]$Targets = @("all"),
     [string]$ConfigPath = "",
     [switch]$SkipBuildBump,
+    [switch]$PublishRelease,
     [switch]$Once
 )
 
@@ -680,6 +681,14 @@ function Invoke-MultiPlatformPipeline {
         Write-Host (" Tempo total: {0}s" -f [math]::Round($totalSw.Elapsed.TotalSeconds, 1)) -ForegroundColor Cyan
         Write-Host "================================================================`n" -ForegroundColor Green
 
+        if ($PublishRelease) {
+            $publishScript = Join-Path $PSScriptRoot "publish-release.ps1"
+            if (-not (Test-Path $publishScript)) {
+                throw "Script de publicacao nao encontrado em '$publishScript'."
+            }
+            & $publishScript | Out-Host
+        }
+
         return $published
     } finally {
         if (Test-Path $stagingRoot) {
@@ -710,7 +719,7 @@ while ($true) {
     }
 
     while ($true) {
-        $choice = (Read-Host "Escolha uma acao: [G] Gerar outro build | [E] Executar binario local | [S] Sair").Trim().ToUpper()
+        $choice = (Read-Host "Escolha uma acao: [G] Gerar outro build | [E] Executar binario local | [P] Publicar Release no GitHub | [S] Sair").Trim().ToUpper()
 
         if ($choice -eq "G") {
             break
@@ -721,11 +730,14 @@ while ($true) {
             } else {
                 Write-Host "Executavel local nao encontrado." -ForegroundColor Yellow
             }
+        } elseif ($choice -eq "P") {
+            $publishScript = Join-Path $PSScriptRoot "publish-release.ps1"
+            & $publishScript | Out-Host
         } elseif ($choice -eq "S") {
             Write-Host "Encerrado." -ForegroundColor Gray
             exit 0
         } else {
-            Write-Host "Opcao invalida. Use G, E ou S." -ForegroundColor Yellow
+            Write-Host "Opcao invalida. Use G, E, P ou S." -ForegroundColor Yellow
         }
     }
 }

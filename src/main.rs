@@ -9,6 +9,7 @@ mod net_scan;
 mod secrets;
 mod sftp_ops;
 mod ssh;
+mod updater;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -19,6 +20,7 @@ use models::{AuthType, NewApp, NewServer, UpdateApp, UpdateServer};
 use std::io::{self, Read};
 
 fn main() -> Result<()> {
+    updater::cleanup_old_executable();
     let cli = Cli::parse();
     let logger = AuditLogger::next_to_binary()?;
 
@@ -201,6 +203,84 @@ async fn run_cli_command(command: Commands, logger: &AuditLogger) -> Result<()> 
                 println!("{}", agent_guide::build_server_prompt(&srv));
             } else {
                 println!("{}", agent_guide::build_general_prompt());
+            }
+            Ok(())
+        }
+        Commands::Update { check, json } => {
+            let _ = logger.log("CLI", if check { "update --check" } else { "update" });
+            let res = tokio::task::spawn_blocking(updater::check_for_update)
+                .await
+                .context("update check task panicked")??;
+
+            if json && check {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+
+            if !res.update_available {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "DplyAgent já está na versão mais recente (v{}, Build #{}, remoto: Build #{}).",
+                        res.current_version, res.current_build, res.latest_build
+                    );
+                }
+                return Ok(());
+            }
+
+            if check {
+                println!(
+                    "Nova atualização disponível! Atual: Build #{} -> Novo: Build #{} (publicado em {}).",
+                    res.current_build, res.latest_build, res.published_at
+                );
+                if let Some(ref asset) = res.asset {
+                    println!(
+                        "Pacote para {}: {} ({:.2} MB, sha256={})",
+                        res.platform_key,
+                        asset.asset,
+                        asset.size_bytes as f64 / (1024.0 * 1024.0),
+                        asset.sha256
+                    );
+                }
+                println!("Execute `dply update` para baixar e atualizar automaticamente.");
+                return Ok(());
+            }
+
+            println!(
+                "Baixando atualização Build #{} -> Build #{} para '{}'...",
+                res.current_build, res.latest_build, res.platform_key
+            );
+            let res_clone = res.clone();
+            let logger_clone = logger.clone();
+            let updated_path = tokio::task::spawn_blocking(move || {
+                let mut last_pct: u64 = 999;
+                updater::apply_update_to_current_exe(&res_clone, &logger_clone, |done, total| {
+                    if total > 0 {
+                        let pct = (done * 100) / total;
+                        if pct != last_pct && (pct % 10 == 0 || done == total) {
+                            last_pct = pct;
+                            println!(
+                                "  Progresso: {:>3}% ({:.2} / {:.2} MB)",
+                                pct,
+                                done as f64 / (1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0)
+                            );
+                        }
+                    }
+                })
+            })
+            .await
+            .context("update apply task panicked")??;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Atualização concluída com sucesso para o Build #{} em '{}'!",
+                    res.latest_build,
+                    updated_path.display()
+                );
             }
             Ok(())
         }

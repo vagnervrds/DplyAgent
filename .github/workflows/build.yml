@@ -106,6 +106,46 @@ jobs:
             NOTES="Build automático da branch \`main\` — um binário por sistema operacional (\`dply_linux\`, \`dply_macos\`, \`dply_win.exe\`)."
           fi
 
+          PKG_VER="$(grep -E '^version[[:space:]]*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          BUILD_NUM="$(grep -oE '"build":[[:space:]]*[0-9]+' build.json | grep -oE '[0-9]+' | head -n1 || echo 0)"
+          PUB_AT="$(date -u +"%Y-%m-%d_%H-%M-%S-000")"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          WIN_SIZE="$(stat -c%s artifacts/dply_win.exe)"
+          LIN_SIZE="$(stat -c%s artifacts/dply_linux)"
+          MAC_SIZE="$(stat -c%s artifacts/dply_macos)"
+          WIN_SHA="$(sha256sum artifacts/dply_win.exe | awk '{print $1}')"
+          LIN_SHA="$(sha256sum artifacts/dply_linux | awk '{print $1}')"
+          MAC_SHA="$(sha256sum artifacts/dply_macos | awk '{print $1}')"
+
+          cat > artifacts/release.json <<EOF
+          {
+            "version": "${PKG_VER}",
+            "build": ${BUILD_NUM},
+            "published_at": "${PUB_AT}",
+            "notes": "Build #${BUILD_NUM} (v${PKG_VER})",
+            "platforms": {
+              "windows-x86_64": {
+                "asset": "dply_win.exe",
+                "url": "${BASE_URL}/dply_win.exe",
+                "size_bytes": ${WIN_SIZE},
+                "sha256": "${WIN_SHA}"
+              },
+              "linux-x86_64": {
+                "asset": "dply_linux",
+                "url": "${BASE_URL}/dply_linux",
+                "size_bytes": ${LIN_SIZE},
+                "sha256": "${LIN_SHA}"
+              },
+              "macos-x86_64": {
+                "asset": "dply_macos",
+                "url": "${BASE_URL}/dply_macos",
+                "size_bytes": ${MAC_SIZE},
+                "sha256": "${MAC_SHA}"
+              }
+            }
+          }
+          EOF
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
               --target "${{ github.sha }}" \
@@ -116,11 +156,15 @@ jobs:
               artifacts/dply_macos \
               artifacts/dply_win.exe \
               --clobber
+            gh release upload "$TAG" \
+              artifacts/release.json \
+              --clobber
           else
             gh release create "$TAG" \
               artifacts/dply_linux \
               artifacts/dply_macos \
               artifacts/dply_win.exe \
+              artifacts/release.json \
               --target "${{ github.sha }}" \
               --title "$TITLE" \
               --notes "$NOTES"

@@ -149,6 +149,7 @@ Before asking the user what is configured, run:
   `dply push <alias> <local_src1> [local_src2 ...] <remote_dest> [--json]`
 - Follow app logs: `dply logs <name> [--follow]`
 - Open interactive SSH shell (for human use): `dply ssh <alias>`
+- Self-update from GitHub Releases: `dply update [--check] [--json]`
 
 ## 5. Audit Logging
 All CLI actions and server outputs are logged to `<binary_dir>/log/log.log` (1MB rotation, retaining the last 5 files, with automatic secret redaction).

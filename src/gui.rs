@@ -7,6 +7,7 @@ use crate::net_scan::{self, DiscoveredSsh};
 use crate::secrets;
 use crate::sftp_ops::{self, RemoteEntry};
 use crate::ssh;
+use crate::updater::{self, UpdateCheckResult};
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
@@ -54,6 +55,36 @@ enum BgEvent {
     SftpEntries(String, Vec<RemoteEntry>),
     ConsoleOutput(String),
     ScanResults(String, Vec<DiscoveredSsh>),
+    UpdateCheckDone {
+        silent: bool,
+        result: std::result::Result<UpdateCheckResult, String>,
+    },
+    UpdateProgress {
+        build: u64,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateApplied {
+        build: u64,
+        result: std::result::Result<PathBuf, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate { build: u64 },
+    Available(UpdateCheckResult),
+    Downloading {
+        build: u64,
+        downloaded: u64,
+        total: u64,
+    },
+    RestartReady {
+        build: u64,
+        exe_path: PathBuf,
+    },
 }
 
 #[cfg(windows)]
@@ -162,7 +193,11 @@ pub fn run_gui() -> Result<()> {
     eframe::run_native(
         "DplyAgent",
         options,
-        Box::new(|_cc| Ok(Box::new(DplyGui::new()))),
+        Box::new(|cc| {
+            let mut gui = DplyGui::new();
+            gui.trigger_update_check(true, Some(cc.egui_ctx.clone()));
+            Ok(Box::new(gui))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("failed to launch GUI: {e}"))
 }
@@ -230,6 +265,10 @@ struct DplyGui {
 
     // Pending confirmation to remove a server with linked apps: (server_alias, linked_app_names)
     confirm_remove_server: Option<(String, Vec<String>)>,
+
+    // GitHub self-update state
+    update_state: UpdateUiState,
+    pending_close_for_restart: bool,
 }
 
 impl DplyGui {
@@ -291,6 +330,8 @@ impl DplyGui {
             scan_results: Vec::new(),
             test_states: HashMap::new(),
             confirm_remove_server: None,
+            update_state: UpdateUiState::Idle,
+            pending_close_for_restart: false,
         };
         gui.reload_data();
         gui.refresh_local_sftp();
@@ -552,6 +593,90 @@ impl DplyGui {
                     );
                     self.scan_results = results;
                 }
+                BgEvent::UpdateCheckDone { silent, result } => match result {
+                    Ok(info) => {
+                        if info.update_available {
+                            self.status = match self.lang {
+                                Lang::En => format!(
+                                    "New update available on GitHub: Build #{} (current: #{})!",
+                                    info.latest_build, info.current_build
+                                ),
+                                Lang::PtBr => format!(
+                                    "Nova atualização disponível no GitHub: Build #{} (atual: #{})!",
+                                    info.latest_build, info.current_build
+                                ),
+                            };
+                            self.update_state = UpdateUiState::Available(info);
+                        } else {
+                            self.update_state = UpdateUiState::UpToDate {
+                                build: info.current_build,
+                            };
+                            if !silent {
+                                self.status = match self.lang {
+                                    Lang::En => format!(
+                                        "You are already on the latest version (Build #{}).",
+                                        info.current_build
+                                    ),
+                                    Lang::PtBr => format!(
+                                        "Você já está na versão mais recente (Build #{}).",
+                                        info.current_build
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.update_state = UpdateUiState::Idle;
+                        if !silent {
+                            self.log_gui_error(match self.lang {
+                                Lang::En => format!("Update check failed: {err}"),
+                                Lang::PtBr => format!("Falha ao verificar atualização: {err}"),
+                            });
+                        }
+                    }
+                },
+                BgEvent::UpdateProgress {
+                    build,
+                    downloaded,
+                    total,
+                } => {
+                    self.update_state = UpdateUiState::Downloading {
+                        build,
+                        downloaded,
+                        total,
+                    };
+                }
+                BgEvent::UpdateApplied { build, result } => match result {
+                    Ok(exe_path) => {
+                        self.refresh_audit_log();
+                        if Command::new(&exe_path).spawn().is_ok() {
+                            self.pending_close_for_restart = true;
+                            self.status = match self.lang {
+                                Lang::En => format!("Updated to Build #{build}! Restarting..."),
+                                Lang::PtBr => {
+                                    format!("Atualizado para o Build #{build}! Reiniciando...")
+                                }
+                            };
+                        } else {
+                            self.status = match self.lang {
+                                Lang::En => format!(
+                                    "Updated to Build #{build}! Click Restart to launch the new version."
+                                ),
+                                Lang::PtBr => format!(
+                                    "Atualizado para o Build #{build}! Clique em Reiniciar para abrir a nova versão."
+                                ),
+                            };
+                            self.update_state = UpdateUiState::RestartReady { build, exe_path };
+                        }
+                    }
+                    Err(err) => {
+                        self.update_state = UpdateUiState::Idle;
+                        self.log_gui_error(match self.lang {
+                            Lang::En => format!("Update failed: {err}"),
+                            Lang::PtBr => format!("Falha na atualização: {err}"),
+                        });
+                    }
+                },
             }
         }
     }
@@ -560,6 +685,10 @@ impl DplyGui {
 impl eframe::App for DplyGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
+        if self.pending_close_for_restart {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let lang = self.lang;
 
         let prev_tab = self.tab;
@@ -600,6 +729,8 @@ impl eframe::App for DplyGui {
                         env!("DPLY_BUILD_NUMBER"),
                         env!("DPLY_BUILD_DATE")
                     ));
+                    ui.separator();
+                    self.ui_update_controls(ui, ctx);
                 });
             });
         });
@@ -617,6 +748,192 @@ impl eframe::App for DplyGui {
 }
 
 impl DplyGui {
+    fn trigger_update_check(&mut self, silent: bool, egui_ctx: Option<egui::Context>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        if !silent {
+            self.status = self
+                .lang
+                .t(
+                    "Checking GitHub Releases for updates...",
+                    "Verificando atualizações no GitHub Releases...",
+                )
+                .into();
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_for_update().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(BgEvent::UpdateCheckDone { silent, result });
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn trigger_apply_update(&mut self, info: UpdateCheckResult, egui_ctx: egui::Context) {
+        let target_build = info.latest_build;
+        let total = info.asset.as_ref().map(|a| a.size_bytes).unwrap_or(0);
+        self.update_state = UpdateUiState::Downloading {
+            build: target_build,
+            downloaded: 0,
+            total,
+        };
+        self.status = match self.lang {
+            Lang::En => format!("Downloading Build #{target_build} from GitHub..."),
+            Lang::PtBr => format!("Baixando Build #{target_build} do GitHub..."),
+        };
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let logger = AuditLogger::next_to_binary()
+                .or_else(|_| AuditLogger::in_dir(std::env::temp_dir().join("dply_logs")))
+                .expect("failed to initialize audit logger");
+            let mut last_sent = Instant::now();
+            let result = updater::apply_update_to_current_exe(&info, &logger, |done, tot| {
+                if done == tot || last_sent.elapsed() >= Duration::from_millis(60) {
+                    last_sent = Instant::now();
+                    let _ = tx.send(BgEvent::UpdateProgress {
+                        build: target_build,
+                        downloaded: done,
+                        total: tot,
+                    });
+                    egui_ctx.request_repaint();
+                }
+            })
+            .map_err(|e| format!("{e:#}"));
+
+            let _ = tx.send(BgEvent::UpdateApplied {
+                build: target_build,
+                result,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn ui_update_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
+        let state = self.update_state.clone();
+
+        match state {
+            UpdateUiState::Idle => {
+                if ui
+                    .small_button(lang.t("🔄 Check Update", "🔄 Verificar atualização"))
+                    .on_hover_text(lang.t(
+                        "Check GitHub Releases for a newer build",
+                        "Consultar o GitHub Releases por um build mais recente",
+                    ))
+                    .clicked()
+                {
+                    self.trigger_update_check(false, Some(ctx.clone()));
+                }
+            }
+            UpdateUiState::UpToDate { build } => {
+                if ui
+                    .small_button(lang.t("✔ Up to date", "✔ Atualizado"))
+                    .on_hover_text(match lang {
+                        Lang::En => format!("Build #{build} is the latest version. Click to check again."),
+                        Lang::PtBr => format!("Build #{build} já é a versão mais recente. Clique para verificar novamente."),
+                    })
+                    .clicked()
+                {
+                    self.trigger_update_check(false, Some(ctx.clone()));
+                }
+            }
+            UpdateUiState::Checking => {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(lang.t("⏳ Checking...", "⏳ Verificando...")).small(),
+                );
+                ui.spinner();
+            }
+            UpdateUiState::Available(info) => {
+                let size_mb = info
+                    .asset
+                    .as_ref()
+                    .map(|a| a.size_bytes as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                let btn_label = match lang {
+                    Lang::En => format!("⬆ Update to Build #{} ({:.1} MB)", info.latest_build, size_mb),
+                    Lang::PtBr => format!("⬆ Atualizar p/ Build #{} ({:.1} MB)", info.latest_build, size_mb),
+                };
+                let tooltip = match lang {
+                    Lang::En => format!(
+                        "Published: {}\n{}\nDownloads from GitHub, verifies SHA-256, replaces binary and restarts.",
+                        info.published_at,
+                        info.notes.as_deref().unwrap_or("")
+                    ),
+                    Lang::PtBr => format!(
+                        "Publicado em: {}\n{}\nBaixa do GitHub, valida SHA-256, substitui o executável e reinicia automaticamente.",
+                        info.published_at,
+                        info.notes.as_deref().unwrap_or("")
+                    ),
+                };
+                let green_btn = egui::Button::new(
+                    egui::RichText::new(btn_label)
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(28, 138, 68))
+                .small();
+
+                if ui.add(green_btn).on_hover_text(tooltip).clicked() {
+                    self.trigger_apply_update(info, ctx.clone());
+                }
+            }
+            UpdateUiState::Downloading {
+                build,
+                downloaded,
+                total,
+            } => {
+                let frac = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let text = if total > 0 {
+                    format!(
+                        "Build #{build}: {:.0}% ({:.1}/{:.1} MB)",
+                        frac * 100.0,
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    format!(
+                        "Build #{build}: {:.1} MB",
+                        downloaded as f64 / (1024.0 * 1024.0)
+                    )
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(190.0)
+                        .text(text),
+                );
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            UpdateUiState::RestartReady { build, exe_path } => {
+                let label = match lang {
+                    Lang::En => format!("🚀 Restart into Build #{build}"),
+                    Lang::PtBr => format!("🚀 Reiniciar no Build #{build}"),
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(label)
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(egui::Color32::from_rgb(28, 138, 68))
+                .small();
+                if ui.add(btn).clicked() && Command::new(&exe_path).spawn().is_ok() {
+                    self.pending_close_for_restart = true;
+                }
+            }
+        }
+    }
+
     fn ui_confirm_remove_server_modal(&mut self, ctx: &egui::Context) {
         let Some((alias, linked_apps)) = self.confirm_remove_server.clone() else {
             return;
@@ -2126,6 +2443,8 @@ mod tests {
             scan_results: Vec::new(),
             test_states: HashMap::new(),
             confirm_remove_server: None,
+            update_state: UpdateUiState::Idle,
+            pending_close_for_restart: false,
         }
     }
 

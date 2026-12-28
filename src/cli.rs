@@ -105,6 +105,15 @@ pub enum Commands {
         #[arg(long, conflicts_with = "server")]
         app: Option<String>,
     },
+    /// Check for new builds on GitHub Releases and self-update this binary.
+    Update {
+        /// Only check if a newer build is available without downloading or replacing the binary.
+        #[arg(long)]
+        check: bool,
+        /// Output update check result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Launch the lightweight graphical user interface.
     Ui,
 }
